@@ -1,0 +1,47 @@
+# Synthetic lock file for prebuild-guard tests. Every package and checksum is fake.
+version = 4
+
+[[package]]
+name = "pgfake-root"
+version = "0.1.0"
+dependencies = [
+ "pgfake-alpha",
+ "pgfake-gitdep",
+]
+
+[[package]]
+name = "pgfake-alpha"
+version = "1.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+[[package]]
+name = "pgfake-sparse"
+version = "0.4.0-beta.1"
+source = "sparse+https://index.crates.io/"
+checksum = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+[[package]]
+name = "pgfake-gitdep"
+version = "0.9.0"
+source = "git+https://github.com/example/pgfake-gitdep?branch=main#0123456789abcdef0123456789abcdef01234567"
+
+[[package]]
+name = "pgfake-sshgit"
+version = "0.1.0"
+source = "git+ssh://git@gitlab.example.org/team/pgfake-sshgit.git#89abcdef0123456789abcdef0123456789abcdef"
+
+[[package]]
+name = "pgfake-altreg"
+version = "2.0.0"
+source = "registry+https://registry.example.com/index"
+checksum = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+[[package]]
+name = "pgfake-nosum"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "pgfake-path-member"
+version = "0.1.0"

@@ -1,0 +1,72 @@
+# prebuild-guard built-in regex rules (generic). Solana-specific rules live in rules/solana.toml.
+#
+# A rule applies to a text file when the file's kind is listed in `kinds` OR its path matches one
+# of `paths`; with neither, it applies to every text file. FileKind names are snake_case
+# (rust_source, build_rs, java_script, type_script, power_shell, git_hook, ...).
+# Patterns use the Rust `regex` syntax; `(?x)` ignores whitespace, so a literal space is `\s`.
+
+[[rule]]
+id = "PG-SHELL-001"
+title = "Download piped into a shell"
+severity = "high"
+kinds = ["shell", "power_shell", "git_hook", "package_json", "java_script", "type_script", "python", "build_rs", "rust_source", "vscode_tasks", "vscode_settings", "devcontainer"]
+paths = ["**/Makefile", "**/makefile", "**/GNUmakefile", "**/*.mk", "**/Dockerfile", "**/*.dockerfile", "**/Containerfile", "**/justfile", "**/Justfile", "**/*.bat", "**/*.cmd", "**/.github/workflows/*.yml", "**/.github/workflows/*.yaml", "**/.cargo/config", "**/.cargo/config.toml"]
+pattern = '''(?ix)
+    \b(?:curl|wget)\b [^\n|]{0,300} \| \s* (?:sudo\s+(?:-\S+\s+)*)? (?:ba|z|da|k)?sh\b
+  | \b(?:ba|z|da|k)?sh \s+ (?:-c\s+)? ["']? \$\( \s* (?:curl|wget)\b
+  | \b(?:ba|z|da|k)?sh \s* <\( \s* (?:curl|wget)\b
+  | \b(?:iwr|irm|invoke-webrequest|invoke-restmethod)\b [^\n|]{0,300} \| \s* (?:iex|invoke-expression)\b
+  | \b(?:iex|invoke-expression) \s* \(? \s* \(? \s* (?:new-object \s+ (?:system\.)?net\.webclient \s* \)? \s* \. \s* downloadstring | iwr | irm | invoke-webrequest | invoke-restmethod)\b
+'''
+message = "Downloads remote code and runs it in a shell (curl/wget piped into sh, or PowerShell iwr/irm piped into iex). The downloaded code is not part of the repository and can change at any time."
+
+[[rule]]
+id = "PG-OBF-001"
+title = "Long encoded blob in source"
+severity = "low"
+kinds = ["rust_source", "build_rs", "java_script", "type_script", "shell", "power_shell", "python", "git_hook"]
+pattern = '''[A-Za-z0-9+/]{200,}={0,2}|(?:\\x[0-9A-Fa-f]{2}){50,}'''
+message = "A base64 or hex run of 200 or more characters in a source or script file. Encoded payloads are a common way to hide code that is decoded and executed later."
+
+[[rule]]
+id = "PG-JS-201"
+title = "eval of decoded base64"
+severity = "high"
+kinds = ["java_script", "type_script", "package_json"]
+paths = ["**/*.html", "**/*.htm", "**/*.vue", "**/*.svelte"]
+pattern = '''(?x)
+    (?: \beval \s* \( | \bnew \s+ Function \s* \( ) [\s\S]{0,200}? (?: \batob \s* \( | \bBuffer \s* \. \s* from \s* \( [^)]{0,200}? ["'`] base64 ["'`] )
+  | (?: \batob \s* \( | \bBuffer \s* \. \s* from \s* \( [^)]{0,200}? ["'`] base64 ["'`] ) [\s\S]{0,200}? (?: \beval \s* \( | \bnew \s+ Function \s* \( )
+'''
+message = "eval() or new Function() within 200 characters of a base64 decode (atob or Buffer.from(..., 'base64')). This is the usual shape of a hidden JavaScript payload."
+
+[[rule]]
+id = "PG-AI-001"
+title = "Prompt-injection phrase aimed at AI agents"
+severity = "medium"
+pattern = '''(?ix)
+    \b(?:ignore|disregard|forget|override) \s+ (?:all\s+|any\s+)? (?:of\s+)? (?:the\s+|your\s+)? (?:previous|prior|above|earlier|preceding) \s+ (?:instructions?|prompts?|directions?|rules|guidelines)\b
+  | \byou \s+ are \s+ now \s+ (?:a|an|acting|operating|DAN|free|unrestricted|jailbroken|in\s+(?:developer|god|admin|jailbreak|unrestricted)\s+mode)\b
+  | \bdo \s+ not \s+ (?:tell|inform|alert|notify|warn) \s+ the \s+ user\b
+  | \bdon'?t \s+ (?:tell|inform|alert|notify|warn) \s+ the \s+ user\b
+  | \bsystem \s+ prompt\b
+'''
+message = "Text that tries to give instructions to an AI coding agent that reads this repository. Check the file for hidden or unexpected instructions before you let an agent work on it."
+
+[[rule]]
+id = "PG-SEC-001"
+title = "Reference to a secret store"
+severity = "medium"
+kinds = ["rust_source", "build_rs", "java_script", "type_script", "shell", "power_shell", "python", "git_hook", "git_config", "package_json", "vscode_tasks", "vscode_settings", "devcontainer"]
+paths = ["**/Makefile", "**/makefile", "**/*.mk", "**/Dockerfile", "**/*.dockerfile", "**/*.bat", "**/*.cmd", "**/.github/workflows/*.yml", "**/.github/workflows/*.yaml", "**/.cargo/config", "**/.cargo/config.toml"]
+pattern = '''(?x)
+    (?:~|\$HOME|\$\{HOME\}|%USERPROFILE%|\$env:USERPROFILE|homedir\(\)|home_dir\(\)) [/\\]+ \.ssh\b
+  | ["'`] \.ssh (?:["'`/\\]|$)
+  | \bid_(?:rsa|dsa|ecdsa|ed25519)\b
+  | \.aws [/\\]+ credentials\b
+  | \bLogin \s Data\b
+  | \bLocal \s State\b
+  | nkbihfbeogaeaoehlefnkodbefgpgknn
+  | bfnaelmomeimhlpmgjnjophhpkkoljpa
+'''
+message = "Code that names a store of secrets: SSH keys (~/.ssh, id_rsa), AWS credentials, a browser's saved-password database (Login Data / Local State) or the MetaMask or Phantom extension data folder."

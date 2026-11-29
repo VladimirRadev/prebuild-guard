@@ -1,0 +1,3 @@
+#!/bin/sh
+# Inert sample hook; git does not run *.sample files.
+exit 0

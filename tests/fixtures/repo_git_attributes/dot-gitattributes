@@ -1,0 +1,3 @@
+# Inert test fixture for prebuild-guard.
+*.txt text
+*.dat filter=fixture-filter

@@ -1,0 +1,10 @@
+# Inert test fixture for prebuild-guard.
+[core]
+	repositoryformatversion = 0
+	hooksPath = .githooks-fixture
+	fsmonitor = echo inert-fixture
+	sshCommand = echo inert-fixture
+	pager = cat
+[alias]
+	st = status
+	fixture = !echo inert-fixture

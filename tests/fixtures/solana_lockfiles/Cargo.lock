@@ -1,0 +1,9 @@
+# Inert test fixture for prebuild-guard.
+version = 4
+
+[[package]]
+name = "fixture"
+version = "0.1.0"
+checksum = "abababababababababababababababababababababababababababababababab"
+note = "FakeKeyDoNotUseFakeKeyDoNotUseFakeKeyDoNotUseFakeKeyDoNotUseFakeKeyDoNotUseFakeKeyDoNotU"
+bytes = [7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7]

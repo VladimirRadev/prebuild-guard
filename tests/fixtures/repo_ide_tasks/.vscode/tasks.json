@@ -1,0 +1,18 @@
+// Inert test fixture for prebuild-guard. VS Code reads this file as JSONC.
+{
+  "version": "2.0.0",
+  /* a block comment */
+  "tasks": [
+    {
+      "label": "fixture-manual",
+      "type": "shell",
+      "command": "echo inert-fixture",
+    },
+    {
+      "label": "fixture-auto", // runs when the folder opens
+      "type": "shell",
+      "command": "echo inert-fixture // not a comment inside a string",
+      "runOptions": { "runOn": "folderOpen" },
+    },
+  ],
+}

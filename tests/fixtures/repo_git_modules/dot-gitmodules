@@ -1,0 +1,16 @@
+# Inert test fixture for prebuild-guard.
+[submodule "ext-transport"]
+	path = vendor/a
+	url = ext::sh -c echo% inert-fixture
+[submodule "file-transport"]
+	path = vendor/b
+	url = file:///tmp/inert-fixture
+[submodule "unknown-host"]
+	path = vendor/c
+	url = https://git.example.invalid/fixture/c.git
+[submodule "allowed-host"]
+	path = vendor/d
+	url = https://github.com/example/d.git
+[submodule "relative"]
+	path = vendor/e
+	url = ../e.git

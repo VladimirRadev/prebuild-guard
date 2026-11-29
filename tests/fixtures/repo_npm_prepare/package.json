@@ -1,0 +1,8 @@
+{
+  "name": "fixture-npm-prepare",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "prepare": "node build.js"
+  }
+}
