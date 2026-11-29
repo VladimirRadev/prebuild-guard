@@ -1,5 +1,5 @@
-// Inert test fixture for prebuild-guard: everything below is inside a comment and never runs.
-/*
+// Inert test fixture for prebuild-guard: the import has no side effects and the call is dead code.
 import { spawn } from 'node:child_process';
-spawn('echo', ['prebuild-guard-fixture']);
-*/
+if (false) {
+  spawn('echo', ['prebuild-guard-fixture']);
+}

@@ -29,6 +29,7 @@ fn run_text(rel_path: &str, kind: FileKind, text: &str) -> Vec<Finding> {
         origin: Origin::Repository,
         proc_macro_dirs: Vec::new(),
         lifecycle_script_targets: Vec::new(),
+        build_time_files: Vec::new(),
     };
     let file = ScannedFile {
         rel_path,
@@ -66,9 +67,9 @@ fn pack_has_the_five_rules_with_their_severities() {
     assert_eq!(
         got,
         vec![
-            ("PG-SOL-001".to_string(), Severity::Medium),
-            ("PG-SOL-002".to_string(), Severity::High),
-            ("PG-SOL-003".to_string(), Severity::High),
+            ("PG-SOL-001".to_string(), Severity::Info),
+            ("PG-SOL-002".to_string(), Severity::Low),
+            ("PG-SOL-003".to_string(), Severity::Low),
             ("PG-SOL-004".to_string(), Severity::Medium),
             ("PG-SOL-005".to_string(), Severity::Info),
         ]
@@ -76,11 +77,11 @@ fn pack_has_the_five_rules_with_their_severities() {
 }
 
 #[test]
-fn keypair_path_is_medium() {
+fn keypair_path_is_info() {
     let f = run("solana_keypair_path/deploy.sh", FileKind::Shell);
     let hits = with_id(&f, "PG-SOL-001");
     assert_eq!(hits.len(), 1, "{:?}", ids(&f));
-    assert_eq!(hits[0].severity, Severity::Medium);
+    assert_eq!(hits[0].severity, Severity::Info);
     assert_eq!(hits[0].location.line, Some(2));
     for text in [
         "let p = home.join(\".config\").join(\"solana\").join(\"id.json\");",
@@ -105,12 +106,18 @@ fn keypair_path_in_docs_and_configs_is_not_reported() {
 }
 
 #[test]
-fn base58_secret_key_is_high_and_masked() {
+fn base58_secret_key_is_low_and_masked() {
     let f = run("solana_base58_secret/config.js", FileKind::JavaScript);
     let hits = with_id(&f, "PG-SOL-002");
     assert_eq!(hits.len(), 1, "{:?}", ids(&f));
-    assert_eq!(hits[0].severity, Severity::High);
+    assert_eq!(hits[0].severity, Severity::Low);
     assert_eq!(hits[0].location.line, Some(2));
+    // A 64-byte transaction signature has the same length; the message says so.
+    assert!(
+        hits[0].message.to_lowercase().contains("signature"),
+        "{}",
+        hits[0].message
+    );
     let snippet = hits[0].snippet.as_deref().unwrap();
     assert!(
         !snippet.contains("FakeKeyDoNotUse"),
@@ -156,11 +163,11 @@ fn base64_and_hex_runs_are_not_base58_keys() {
 }
 
 #[test]
-fn keypair_byte_array_is_high() {
+fn keypair_byte_array_is_low() {
     let f = run("solana_keypair_json/wallet.json", FileKind::Text);
     let hits = with_id(&f, "PG-SOL-003");
     assert_eq!(hits.len(), 1, "{:?}", ids(&f));
-    assert_eq!(hits[0].severity, Severity::High);
+    assert_eq!(hits[0].severity, Severity::Low);
     assert_eq!(hits[0].location.line, Some(1));
 
     let pretty = format!(

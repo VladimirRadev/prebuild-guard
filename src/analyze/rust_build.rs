@@ -1,17 +1,25 @@
 //! Rust source analyzer (lane 2).
 //!
 //! Every `.rs` file is parsed with `syn` and walked with `syn::visit`; nothing is compiled or
-//! run. A file is *build-time* code when it is a build script (`FileKind::BuildRs`) or lies in a
-//! proc-macro crate listed in `ScanContext::proc_macro_dirs` (outside its `tests/`, `benches/`
-//! and `examples/`); such code runs on the machine that builds the crate, so most detections are
-//! more severe there. Everything else is *runtime* code: key stealers such as `faster_log` (2025)
-//! did their work at runtime, so runtime code is analyzed too.
+//! run. A file is *build-time* code when the scanner lists it in
+//! `ScanContext::build_time_files`: package build scripts, the modules and `include!` files they
+//! load, and proc-macro crate sources outside `tests/`, `benches/` and `examples/`. Such code
+//! runs on the machine that builds the crate, so most detections are more severe there.
+//! Everything else is *runtime* code: key stealers such as `faster_log` (2025) did their work at
+//! runtime, so runtime code is analyzed too.
 //!
 //! Detections are collected per function or item, and each detection kind is reported at most
-//! once per function or item, at its first occurrence. Macro bodies are parsed as a
+//! once per function or item, at its first occurrence. Key hunting (PG-RUST-070) and the
+//! combinations (PG-RUST-100/101) are decided per file. Macro bodies are parsed as a
 //! comma-separated expression list when possible and scanned token by token otherwise.
 //! Imports (`use` items) are resolved, so `use std::process::Command; Command::new(..)` and
 //! `use clap::Command; Command::new(..)` are told apart.
+//!
+//! PG-RUST-050 follows decoded or embedded bytes inside one function: through `let` bindings,
+//! `unwrap()`-style calls and `String::from_utf8`, into `fs::write` or a `File::create` handle,
+//! and from there to `set_permissions` or `Command::new` on the same path expression, or
+//! directly into `Command` arguments or a child's standard input. Bytes handed to any other
+//! function are not followed.
 //!
 //! Untrusted input may be built to exhaust the stack. The file is first lexed (proc-macro2's
 //! lexer is iterative) and its nesting depth estimated without recursion; a file above
@@ -24,7 +32,7 @@ use crate::model::{
 };
 use crate::rules::{text, RuleMeta};
 use proc_macro2::{Delimiter, Span, TokenStream, TokenTree};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
@@ -65,27 +73,27 @@ const NET_RUNTIME: RustRule = RustRule {
     title: "Network access in runtime code",
     description: "Runtime code uses std::net, reqwest, ureq, hyper, curl, isahc, attohttpc or \
                   lettre/SMTP. Normal for many crates; it matters together with a key read \
-                  (PG-RUST-100).",
+                  (PG-RUST-101) or key hunting (PG-RUST-100).",
 };
 const CMD_TOOLCHAIN: RustRule = RustRule {
     id: "PG-RUST-020",
     severity: Severity::Info,
     title: "Build-time code runs a toolchain program",
-    description: "A build script or proc-macro crate runs rustc, cc, c++, clang, gcc, ar, \
-                  pkg-config, cmake, make, git, perl or nasm, or a program named by a toolchain \
-                  environment variable such as RUSTC or CC.",
+    description: "Build-time code runs rustc, cargo, rustup, cc, c++, clang, gcc, ar, ld, lld, \
+                  link, cl, pkg-config, cmake, make, git, perl, nasm, protoc, xcrun, windres or \
+                  rc, or a program named by a toolchain environment variable such as RUSTC or CC.",
 };
 const CMD_OTHER: RustRule = RustRule {
     id: "PG-RUST-021",
     severity: Severity::High,
     title: "Build-time code runs a non-toolchain program",
-    description: "A build script or proc-macro crate runs a program that is not a known \
-                  toolchain program (for example sh, bash, cmd, powershell, curl or wget), or a \
-                  program whose name is computed at build time.",
+    description: "Build-time code runs a program that is not a known toolchain program (for \
+                  example sh, bash, cmd, powershell, curl or wget), or a program whose name is \
+                  computed at build time. Common in -sys crates that run ./configure.",
 };
 const CMD_RUNTIME: RustRule = RustRule {
     id: "PG-RUST-022",
-    severity: Severity::Medium,
+    severity: Severity::Low,
     title: "Runtime code spawns a process",
     description: "Runtime code runs another program (std::process::Command, tokio::process, \
                   libc/nix exec or system calls).",
@@ -106,7 +114,8 @@ const SECRET_READ: RustRule = RustRule {
     description: "A function names a wallet key or credential path and also resolves the home \
                   directory (dirs::home_dir, home::home_dir, env HOME/USERPROFILE) or reads files \
                   (std::fs::read*, File::open, include_str!/include_bytes!). The weaker names \
-                  .env, Config.toml and keystore count only together with a home-directory lookup.",
+                  .env, Config.toml and keystore count only together with a home-directory lookup. \
+                  High in build-time code, Medium in runtime code (wallet CLIs do this).",
 };
 const ENV_ITER: RustRule = RustRule {
     id: "PG-RUST-040",
@@ -127,9 +136,10 @@ const DECODE_EXEC: RustRule = RustRule {
     id: "PG-RUST-050",
     severity: Severity::Critical,
     title: "Decoded or embedded bytes executed",
-    description: "A function base64/hex-decodes data or embeds bytes with include_bytes! and also \
-                  sets an executable permission (set_mode/from_mode with an exec bit, \
-                  PermissionsExt) or runs a non-toolchain program: the pattern of a dropper.",
+    description: "A function base64/hex-decodes data or embeds bytes with include_bytes!, and the \
+                  bytes flow into a file that the function then makes executable (set_permissions \
+                  with an exec bit) or runs (Command::new on that path), or into a process \
+                  (Command arguments or a child's standard input): the pattern of a dropper.",
 };
 const STARTUP_HOOK: RustRule = RustRule {
     id: "PG-RUST-060",
@@ -144,9 +154,10 @@ const KEY_HUNT: RustRule = RustRule {
     id: "PG-RUST-070",
     severity: Severity::High,
     title: "Code hunts for base58 private keys",
-    description: "A regex for 87-88 base58 characters (the length of a Solana secret key), or \
-                  base58 decoding / a base58 regex applied in a function that reads files or \
-                  walks directories.",
+    description: "One finding per file that walks directories or reads files in bulk \
+                  (fs::read_dir, walkdir, glob, or file reads inside a loop or an iterator \
+                  closure) and also decodes base58 or holds a regex for 87-88 base58 characters, \
+                  the length of a Solana secret key.",
 };
 const PARSE_FAILED: RustRule = RustRule {
     id: "PG-RUST-090",
@@ -158,13 +169,23 @@ const PARSE_FAILED: RustRule = RustRule {
 const COMBINATION: RustRule = RustRule {
     id: "PG-RUST-100",
     severity: Severity::Critical,
-    title: "Key theft or build-time attack pattern",
-    description: "One extra finding per file when a wallet key or credential read (PG-RUST-031) \
-                  or key hunting (PG-RUST-070) appears together with network use in the same \
-                  file, or when build-time code uses the network or runs a non-toolchain program.",
+    title: "Key theft or dropper pattern",
+    description: "One extra finding per file when build-time code reads a wallet key or \
+                  credential file (PG-RUST-031) or hunts for keys (PG-RUST-070) and uses the \
+                  network; when any code hunts for keys and uses the network; or when decoded or \
+                  embedded bytes are executed (PG-RUST-050).",
+};
+const COMBINATION_RUNTIME: RustRule = RustRule {
+    id: "PG-RUST-101",
+    severity: Severity::High,
+    title: "Wallet key read and network use in runtime code",
+    description: "One extra finding per runtime file that reads a wallet key or credential file \
+                  (PG-RUST-031) and uses the network. Wallet CLIs and clients do this (they read \
+                  ~/.config/solana/id.json and talk to an RPC node); check that the key bytes \
+                  never reach a network call.",
 };
 
-const ALL_RULES: [&RustRule; 14] = [
+const ALL_RULES: [&RustRule; 15] = [
     &NET_BUILD,
     &NET_RUNTIME,
     &CMD_TOOLCHAIN,
@@ -179,6 +200,7 @@ const ALL_RULES: [&RustRule; 14] = [
     &KEY_HUNT,
     &PARSE_FAILED,
     &COMBINATION,
+    &COMBINATION_RUNTIME,
 ];
 
 /// Metadata of the rules this analyzer reports (for `prebuild-guard rules` and SARIF).
@@ -302,8 +324,10 @@ impl Analyzer for RustBuildAnalyzer {
 /// Where a file's code runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Where {
+    /// A package build script.
     BuildScript,
-    ProcMacro,
+    /// Another build-time file: a module loaded by a build script, or a proc-macro crate source.
+    BuildTime,
     Runtime,
 }
 
@@ -315,34 +339,36 @@ impl Where {
     fn phrase(self) -> &'static str {
         match self {
             Where::BuildScript => "a build script",
-            Where::ProcMacro => "a proc-macro crate",
+            Where::BuildTime => "build-time code",
             Where::Runtime => "runtime code",
         }
     }
 }
 
+/// Build-time code is exactly what the scanner lists in `ScanContext::build_time_files`.
 fn context_of(file: &ScannedFile<'_>, ctx: &ScanContext) -> Where {
-    if file.kind == FileKind::BuildRs {
-        return Where::BuildScript;
-    }
-    let path = file.rel_path.replace('\\', "/");
-    let in_proc_macro = ctx.proc_macro_dirs.iter().any(|dir| {
-        let dir = dir.trim_end_matches('/');
-        let dir = if dir == "." { "" } else { dir };
-        let rest = if dir.is_empty() {
-            Some(path.as_str())
-        } else {
-            path.strip_prefix(dir).and_then(|r| r.strip_prefix('/'))
-        };
-        rest.is_some_and(|r| {
-            !(r.starts_with("tests/") || r.starts_with("benches/") || r.starts_with("examples/"))
-        })
-    });
-    if in_proc_macro {
-        Where::ProcMacro
-    } else {
+    let me = normalize_rel_path(file.rel_path);
+    if !ctx
+        .build_time_files
+        .iter()
+        .any(|f| normalize_rel_path(f) == me)
+    {
         Where::Runtime
+    } else if file.kind == FileKind::BuildRs {
+        Where::BuildScript
+    } else {
+        Where::BuildTime
     }
+}
+
+/// A relative path with forward slashes and without leading `./`.
+pub(crate) fn normalize_rel_path(path: &str) -> String {
+    let p = path.replace('\\', "/");
+    let mut s = p.as_str();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    s.to_string()
 }
 
 /// What every finding of one file shares.
@@ -610,8 +636,10 @@ const NET_CRATES: [&str; 7] = [
     "lettre",
 ];
 
-const TOOLCHAIN_PROGRAMS: [&str; 14] = [
+const TOOLCHAIN_PROGRAMS: [&str; 24] = [
     "rustc",
+    "cargo",
+    "rustup",
     "cc",
     "c++",
     "clang",
@@ -625,6 +653,14 @@ const TOOLCHAIN_PROGRAMS: [&str; 14] = [
     "git",
     "perl",
     "nasm",
+    "protoc",
+    "xcrun",
+    "ld",
+    "lld",
+    "cl",
+    "link",
+    "windres",
+    "rc",
 ];
 
 const TOOLCHAIN_ENV: [&str; 17] = [
@@ -1170,6 +1206,148 @@ fn is_toolchain_source(info: &ArgInfo, bindings: &HashSet<String>) -> bool {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Data flow of decoded or embedded bytes (PG-RUST-050) and per-item iteration (PG-RUST-070)
+// ---------------------------------------------------------------------------------------------
+
+/// Methods whose result carries the bytes of their receiver.
+const PASSTHROUGH_METHODS: [&str; 17] = [
+    "unwrap",
+    "expect",
+    "unwrap_or_default",
+    "unwrap_or",
+    "unwrap_or_else",
+    "to_vec",
+    "into_vec",
+    "as_slice",
+    "as_ref",
+    "as_bytes",
+    "into_bytes",
+    "to_owned",
+    "to_string",
+    "into_owned",
+    "clone",
+    "into",
+    "as_str",
+];
+
+/// Functions whose result carries the bytes of their arguments.
+const PASSTHROUGH_FNS: [&str; 5] = [
+    "from_utf8",
+    "from_utf8_lossy",
+    "from_utf8_unchecked",
+    "from",
+    "new",
+];
+
+/// Iterator methods whose closure runs once per item.
+const ITER_CLOSURE_METHODS: [&str; 7] = [
+    "for_each",
+    "try_for_each",
+    "filter_map",
+    "flat_map",
+    "find_map",
+    "fold",
+    "try_fold",
+];
+
+/// Methods that exist on `Option` / `Result` too; they iterate only on an iterator chain.
+const ITER_CHAIN_METHODS: [&str; 5] = ["map", "filter", "any", "all", "find"];
+
+const ITERATOR_SOURCES: [&str; 8] = [
+    "iter",
+    "into_iter",
+    "iter_mut",
+    "par_iter",
+    "into_par_iter",
+    "lines",
+    "flatten",
+    "read_dir",
+];
+
+fn is_decode_method(imports: &Imports, name: &str, receiver: &Expr) -> bool {
+    match name {
+        "decode" | "decode_vec" | "decode_to_vec" => {
+            let mut r = Vec::new();
+            receiver_idents(imports, receiver, &mut r);
+            r.iter().any(|x| has_codec_marker(x))
+        }
+        "from_hex" => true,
+        _ => false,
+    }
+}
+
+/// The innermost expression of a method chain or field access (`a.b.c()?` -> `a`).
+fn chain_root(e: &Expr) -> &Expr {
+    match e {
+        Expr::MethodCall(m) => chain_root(&m.receiver),
+        Expr::Try(t) => chain_root(&t.expr),
+        Expr::Await(a) => chain_root(&a.base),
+        Expr::Reference(r) => chain_root(&r.expr),
+        Expr::Paren(p) => chain_root(&p.expr),
+        Expr::Group(g) => chain_root(&g.expr),
+        Expr::Field(f) => chain_root(&f.base),
+        _ => e,
+    }
+}
+
+/// The local name at the root of a method chain or field access.
+fn root_ident(e: &Expr) -> Option<String> {
+    match chain_root(e) {
+        Expr::Path(p) => p.path.get_ident().map(|i| i.to_string()),
+        _ => None,
+    }
+}
+
+fn block_tail(b: &syn::Block) -> Option<&Expr> {
+    match b.stmts.last() {
+        Some(syn::Stmt::Expr(e, None)) => Some(e),
+        _ => None,
+    }
+}
+
+/// What identifies a path expression: its local names, field accesses, function paths and
+/// string literals. Method names are left out, so `&out` and `out.as_path()` are the same path
+/// while `dir.join("a.c")` and `dir.join("tool")` are not.
+fn path_markers(e: &Expr) -> BTreeSet<String> {
+    let mut probe = MarkerProbe::default();
+    probe.visit_expr(e);
+    probe.0
+}
+
+#[derive(Default)]
+struct MarkerProbe(BTreeSet<String>);
+
+impl<'ast> Visit<'ast> for MarkerProbe {
+    fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+        let joined = segments(&node.path).join("::");
+        if joined != "self" {
+            self.0.insert(joined);
+        }
+    }
+
+    fn visit_expr_field(&mut self, node: &'ast syn::ExprField) {
+        if let (Expr::Path(base), syn::Member::Named(member)) = (&*node.base, &node.member) {
+            self.0
+                .insert(format!("{}.{member}", segments(&base.path).join("::")));
+            return;
+        }
+        visit::visit_expr_field(self, node);
+    }
+
+    fn visit_lit_str(&mut self, node: &'ast syn::LitStr) {
+        self.0.insert(format!("{:?}", node.value()));
+    }
+
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        if let Ok(exprs) = node.parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated) {
+            for e in &exprs {
+                self.visit_expr(e);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Collector: per-function / per-item detections
 // ---------------------------------------------------------------------------------------------
 
@@ -1184,7 +1362,10 @@ struct Scope {
     secret_weak: Option<(Pos, SecretNeedle)>,
     home: Option<Pos>,
     fs_read: Option<Pos>,
-    dir_walk: Option<Pos>,
+    /// Directory traversal (read_dir, walkdir, glob).
+    dir_walk: Option<(Pos, String)>,
+    /// A file read inside a loop or an iterator closure.
+    bulk_read: Option<(Pos, String)>,
     env_iter: Option<(Pos, String)>,
     env_token: Option<(Pos, String)>,
     decode: Option<(Pos, String)>,
@@ -1192,8 +1373,23 @@ struct Scope {
     hook: Option<(Pos, String)>,
     b58_decode: Option<Pos>,
     b58_regex_key: Option<Pos>,
-    b58_regex_any: Option<Pos>,
     toolchain_bindings: HashSet<String>,
+    /// Loops and iterator closures around the current position.
+    loop_depth: usize,
+    /// Local names bound to decoded or embedded bytes.
+    tainted: HashSet<String>,
+    /// Path expressions (as [`path_markers`]) written with decoded or embedded bytes.
+    payload_paths: Vec<BTreeSet<String>>,
+    /// Local names bound to a file opened for writing, with its path markers.
+    file_handles: HashMap<String, BTreeSet<String>>,
+    /// File handles that received decoded or embedded bytes.
+    written_handles: HashSet<String>,
+    /// Local names bound to a `Command` (or the child it spawned).
+    cmd_vars: HashSet<String>,
+    /// `set_permissions` on a file that received decoded or embedded bytes.
+    perm_on_payload: Option<Pos>,
+    /// Decoded or embedded bytes reached a process: where, and how.
+    dropper: Option<(Pos, &'static str)>,
 }
 
 fn first<T>(slot: &mut Option<T>, value: T) {
@@ -1243,6 +1439,202 @@ impl<'i> Collector<'i> {
         self.stack.last_mut().expect("module scope is never popped")
     }
 
+    fn scope(&self) -> &Scope {
+        self.stack.last().expect("module scope is never popped")
+    }
+
+    /// Whether `e` evaluates to decoded or embedded bytes (or text made from them).
+    fn tainted(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Path(p) => p
+                .path
+                .get_ident()
+                .is_some_and(|i| self.scope().tainted.contains(&i.to_string())),
+            Expr::Reference(r) => self.tainted(&r.expr),
+            Expr::Paren(p) => self.tainted(&p.expr),
+            Expr::Group(g) => self.tainted(&g.expr),
+            Expr::Try(t) => self.tainted(&t.expr),
+            Expr::Await(a) => self.tainted(&a.base),
+            Expr::Cast(c) => self.tainted(&c.expr),
+            Expr::Array(a) => a.elems.iter().any(|x| self.tainted(x)),
+            Expr::MethodCall(m) => {
+                let name = m.method.to_string();
+                is_decode_method(self.imports, &name, &m.receiver)
+                    || (PASSTHROUGH_METHODS.contains(&name.as_str()) && self.tainted(&m.receiver))
+            }
+            Expr::Call(c) => {
+                let Expr::Path(p) = &*c.func else {
+                    return false;
+                };
+                let segs = self.imports.resolve(&segments(&p.path));
+                is_decode_fn(&segs)
+                    || (segs
+                        .last()
+                        .is_some_and(|l| PASSTHROUGH_FNS.contains(&l.as_str()))
+                        && c.args.iter().any(|a| self.tainted(a)))
+            }
+            Expr::Macro(m) => m
+                .mac
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "include_bytes"),
+            Expr::Block(b) => block_tail(&b.block).is_some_and(|t| self.tainted(t)),
+            Expr::Unsafe(u) => block_tail(&u.block).is_some_and(|t| self.tainted(t)),
+            _ => false,
+        }
+    }
+
+    /// Path markers of a file that `e` opens for writing (`File::create(p)?`,
+    /// `OpenOptions::new()..open(p)`).
+    fn file_target(&self, e: &Expr) -> Option<BTreeSet<String>> {
+        match e {
+            Expr::Try(t) => self.file_target(&t.expr),
+            Expr::Await(a) => self.file_target(&a.base),
+            Expr::Reference(r) => self.file_target(&r.expr),
+            Expr::Paren(p) => self.file_target(&p.expr),
+            Expr::Group(g) => self.file_target(&g.expr),
+            Expr::MethodCall(m) => match m.method.to_string().as_str() {
+                "unwrap" | "expect" => self.file_target(&m.receiver),
+                "open" => {
+                    let mut r = Vec::new();
+                    receiver_idents(self.imports, &m.receiver, &mut r);
+                    if r.iter().any(|x| x == "OpenOptions" || x == "options") {
+                        m.args.first().map(path_markers)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
+            Expr::Call(c) => {
+                let Expr::Path(p) = &*c.func else {
+                    return None;
+                };
+                let segs = self.imports.resolve(&segments(&p.path));
+                if matches!(
+                    last_two(&segs),
+                    (Some("File"), Some("create" | "create_new"))
+                ) {
+                    c.args.first().map(path_markers)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `e` names a file that received decoded or embedded bytes.
+    fn is_payload(&self, e: &Expr) -> bool {
+        let m = path_markers(e);
+        !m.is_empty() && self.scope().payload_paths.contains(&m)
+    }
+
+    /// Whether `e` is a `Command` built here or a name bound to one.
+    fn is_command_chain(&self, e: &Expr) -> bool {
+        match chain_root(e) {
+            Expr::Call(c) => matches!(&*c.func, Expr::Path(p)
+                if is_command_new(&self.imports.resolve(&segments(&p.path)), self.imports)),
+            Expr::Path(p) => p
+                .path
+                .get_ident()
+                .is_some_and(|i| self.scope().cmd_vars.contains(&i.to_string())),
+            _ => false,
+        }
+    }
+
+    /// Record that the file handle `handle` received decoded or embedded bytes.
+    fn write_to_handle(&mut self, handle: &str) -> bool {
+        let s = self.cur();
+        match s.file_handles.get(handle).cloned() {
+            Some(m) => {
+                s.payload_paths.push(m);
+                s.written_handles.insert(handle.to_string());
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Data flow at a function call: `fs::write`, `fs::set_permissions`, `io::copy`,
+    /// `Command::new`.
+    fn flow_call(&mut self, segs: &[String], args: &[&Expr], at: Pos) {
+        let tainted0 = args.first().is_some_and(|a| self.tainted(a));
+        let tainted1 = args.get(1).is_some_and(|a| self.tainted(a));
+        match last_two(segs) {
+            (Some("fs"), Some("write")) if tainted1 => {
+                let m = path_markers(args[0]);
+                if !m.is_empty() {
+                    self.cur().payload_paths.push(m);
+                }
+            }
+            (Some("fs"), Some("set_permissions"))
+                if args.first().is_some_and(|a| self.is_payload(a)) =>
+            {
+                first(&mut self.cur().perm_on_payload, at);
+            }
+            (Some("io"), Some("copy")) if tainted0 => {
+                if let Some(h) = args.get(1).and_then(|a| root_ident(a)) {
+                    self.write_to_handle(&h);
+                }
+            }
+            _ => {}
+        }
+        if is_command_new(segs, self.imports) {
+            if let Some(a) = args.first() {
+                let how = if self.is_payload(a) {
+                    Some("runs the file it wrote them to")
+                } else if tainted0 {
+                    Some("runs them as a program name")
+                } else {
+                    None
+                };
+                if let Some(how) = how {
+                    first(&mut self.cur().dropper, (at, how));
+                }
+            }
+        }
+    }
+
+    /// Data flow at a method call: `write_all` / `write`, `arg` / `args`, `set_permissions`.
+    fn flow_method(&mut self, node: &syn::ExprMethodCall, at: Pos) {
+        let name = node.method.to_string();
+        let tainted_arg = node.args.first().is_some_and(|a| self.tainted(a));
+        match name.as_str() {
+            "write_all" | "write" if tainted_arg => {
+                if root_ident(&node.receiver).is_some_and(|h| self.write_to_handle(&h)) {
+                    return;
+                }
+                if let Some(m) = self.file_target(&node.receiver) {
+                    self.cur().payload_paths.push(m);
+                    return;
+                }
+                let mut r = Vec::new();
+                receiver_idents(self.imports, &node.receiver, &mut r);
+                if r.iter().any(|x| x == "stdin") {
+                    first(
+                        &mut self.cur().dropper,
+                        (at, "writes them to the standard input of a process"),
+                    );
+                }
+            }
+            "arg" | "args" if tainted_arg && self.is_command_chain(&node.receiver) => {
+                first(
+                    &mut self.cur().dropper,
+                    (at, "passes them to a process as an argument"),
+                );
+            }
+            "set_permissions"
+                if root_ident(&node.receiver)
+                    .is_some_and(|h| self.scope().written_handles.contains(&h)) =>
+            {
+                first(&mut self.cur().perm_on_payload, at);
+            }
+            _ => {}
+        }
+    }
+
     fn on_path(&mut self, segs: &[String], at: Pos) {
         let s = self.stack.last_mut().expect("module scope");
         if let Some(what) = network_path(segs) {
@@ -1256,9 +1648,15 @@ impl<'i> Collector<'i> {
         }
         if is_fs_read(segs) {
             first(&mut s.fs_read, at);
+            if s.loop_depth > 0 {
+                first(
+                    &mut s.bulk_read,
+                    (at, format!("{} inside a loop", segs.join("::"))),
+                );
+            }
         }
         if is_dir_walk(segs) {
-            first(&mut s.dir_walk, at);
+            first(&mut s.dir_walk, (at, segs.join("::")));
         }
         if segs.iter().any(|x| x == "PermissionsExt") {
             first(&mut s.exec_perm, at);
@@ -1276,10 +1674,8 @@ impl<'i> Collector<'i> {
                 NeedleStrength::Weak => first(&mut s.secret_weak, (at, needle)),
             }
         }
-        match base58_class(value) {
-            Some(Base58Class::KeyLength) => first(&mut s.b58_regex_key, at),
-            Some(Base58Class::Other) => first(&mut s.b58_regex_any, at),
-            None => {}
+        if base58_class(value) == Some(Base58Class::KeyLength) {
+            first(&mut s.b58_regex_key, at);
         }
     }
 
@@ -1330,6 +1726,7 @@ impl<'i> Collector<'i> {
             }
             "from_hex" => first(&mut s.decode, (at, "from_hex()".into())),
             "from_base58" => first(&mut s.b58_decode, at),
+            "read_dir" => first(&mut s.dir_walk, (at, ".read_dir()".into())),
             "set_mode" | "from_mode" if mode_is_exec(info.first_int) => {
                 first(&mut s.exec_perm, at);
             }
@@ -1582,30 +1979,112 @@ impl<'ast> Visit<'ast> for Collector<'_> {
         if let Expr::Path(p) = &*node.func {
             let segs = self.imports.resolve(&segments(&p.path));
             let info = arg_info(self.imports, node.args.iter());
-            self.on_call(&segs, &info, pos(p.path.span()));
+            let at = pos(p.path.span());
+            self.on_call(&segs, &info, at);
+            let args: Vec<&Expr> = node.args.iter().collect();
+            self.flow_call(&segs, &args, at);
         }
         visit::visit_expr_call(self, node);
     }
 
+    /// Like the default walk, but the arguments of an iterator method that runs its closure
+    /// once per item count as loop bodies.
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
         let mut receiver = Vec::new();
         receiver_idents(self.imports, &node.receiver, &mut receiver);
         let info = arg_info(self.imports, node.args.iter());
-        self.on_method(
-            &node.method.to_string(),
-            &receiver,
-            &info,
-            pos(node.method.span()),
-        );
-        visit::visit_expr_method_call(self, node);
+        let name = node.method.to_string();
+        let at = pos(node.method.span());
+        self.on_method(&name, &receiver, &info, at);
+        self.flow_method(node, at);
+
+        for a in &node.attrs {
+            self.visit_attribute(a);
+        }
+        self.visit_expr(&node.receiver);
+        if let Some(t) = &node.turbofish {
+            self.visit_angle_bracketed_generic_arguments(t);
+        }
+        let per_item = ITER_CLOSURE_METHODS.contains(&name.as_str())
+            || (ITER_CHAIN_METHODS.contains(&name.as_str())
+                && receiver
+                    .iter()
+                    .any(|r| ITERATOR_SOURCES.contains(&r.as_str())));
+        if per_item {
+            self.cur().loop_depth += 1;
+        }
+        for a in &node.args {
+            self.visit_expr(a);
+        }
+        if per_item {
+            self.cur().loop_depth -= 1;
+        }
+    }
+
+    fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
+        for a in &node.attrs {
+            self.visit_attribute(a);
+        }
+        self.visit_pat(&node.pat);
+        self.visit_expr(&node.expr);
+        self.cur().loop_depth += 1;
+        self.visit_block(&node.body);
+        self.cur().loop_depth -= 1;
+    }
+
+    fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
+        self.cur().loop_depth += 1;
+        visit::visit_expr_while(self, node);
+        self.cur().loop_depth -= 1;
+    }
+
+    fn visit_expr_loop(&mut self, node: &'ast syn::ExprLoop) {
+        self.cur().loop_depth += 1;
+        visit::visit_expr_loop(self, node);
+        self.cur().loop_depth -= 1;
+    }
+
+    fn visit_expr_assign(&mut self, node: &'ast syn::ExprAssign) {
+        if let Expr::Path(p) = &*node.left {
+            if let Some(id) = p.path.get_ident() {
+                let name = id.to_string();
+                if self.tainted(&node.right) {
+                    self.cur().tainted.insert(name);
+                }
+            }
+        }
+        visit::visit_expr_assign(self, node);
     }
 
     fn visit_local(&mut self, node: &'ast syn::Local) {
         if let (Some(name), Some(init)) = (pat_ident(&node.pat), &node.init) {
-            let info = arg_info(self.imports, [&*init.expr]);
+            let e = &*init.expr;
+            let info = arg_info(self.imports, [e]);
+            let tainted = self.tainted(e);
+            let handle = self.file_target(e);
+            let command = self.is_command_chain(e);
             let s = self.cur();
             if is_toolchain_source(&info, &s.toolchain_bindings) {
-                s.toolchain_bindings.insert(name);
+                s.toolchain_bindings.insert(name.clone());
+            }
+            // A new binding shadows the old one.
+            if tainted {
+                s.tainted.insert(name.clone());
+            } else {
+                s.tainted.remove(&name);
+            }
+            match handle {
+                Some(m) => {
+                    s.file_handles.insert(name.clone(), m);
+                }
+                None => {
+                    s.file_handles.remove(&name);
+                }
+            }
+            if command {
+                s.cmd_vars.insert(name);
+            } else {
+                s.cmd_vars.remove(&name);
             }
         }
         visit::visit_local(self, node);
@@ -1641,14 +2120,19 @@ fn evaluate(scopes: Vec<Scope>, where_: Where, out: &Output<'_>) -> Vec<Finding>
     let build = where_.build_time();
     let place = where_.phrase();
     let mut findings: Vec<Finding> = Vec::new();
-    // (position, reason) of what feeds the file-level combination.
-    let mut steal: Option<Pos> = None;
+    // What feeds the file-level detections, at its first occurrence.
+    let mut secret_read: Option<Pos> = None;
     let mut net_any: Option<(Pos, String)> = None;
-    let mut build_cmd: Option<(Pos, String)> = None;
+    let mut dropper: Option<Pos> = None;
+    let mut traversal: Option<(Pos, String)> = None;
+    let mut base58: Option<(Pos, String)> = None;
     let keep_first = |slot: &mut Option<(Pos, String)>, at: Pos, what: &str| {
         if slot.as_ref().is_none_or(|(p, _)| at < *p) {
             *slot = Some((at, what.to_string()));
         }
+    };
+    let keep_min = |slot: &mut Option<Pos>, at: Pos| {
+        *slot = Some(slot.map_or(at, |p| p.min(at)));
     };
 
     for s in &scopes {
@@ -1685,7 +2169,6 @@ fn evaluate(scopes: Vec<Scope>, where_: Where, out: &Output<'_>) -> Vec<Finding>
                 ));
             }
             if let Some((at, prog)) = &s.cmd_other {
-                keep_first(&mut build_cmd, *at, prog);
                 findings.push(out.finding(
                     &CMD_OTHER,
                     Severity::High,
@@ -1704,7 +2187,7 @@ fn evaluate(scopes: Vec<Scope>, where_: Where, out: &Output<'_>) -> Vec<Finding>
             if let Some((at, prog)) = spawn {
                 findings.push(out.finding(
                     &CMD_RUNTIME,
-                    Severity::Medium,
+                    Severity::Low,
                     *at,
                     format!("{label} spawns a process ({prog})."),
                 ));
@@ -1719,15 +2202,20 @@ fn evaluate(scopes: Vec<Scope>, where_: Where, out: &Output<'_>) -> Vec<Finding>
             _ => None,
         };
         if let Some((at, needle)) = read {
-            steal = Some(steal.map_or(at, |p| p.min(at)));
+            keep_min(&mut secret_read, at);
             let how = match (s.home.is_some(), s.fs_read.is_some()) {
                 (true, true) => "resolves the home directory and reads files",
                 (true, false) => "resolves the home directory",
                 _ => "reads files",
             };
+            let severity = if build {
+                Severity::High
+            } else {
+                Severity::Medium
+            };
             findings.push(out.finding(
                 &SECRET_READ,
-                Severity::High,
+                severity,
                 at,
                 format!(
                     "{label} names {} and {how}, so it reads a wallet key or credential file.",
@@ -1777,20 +2265,18 @@ fn evaluate(scopes: Vec<Scope>, where_: Where, out: &Output<'_>) -> Vec<Finding>
         }
 
         if let Some((at, what)) = &s.decode {
-            let exec = if s.exec_perm.is_some() {
-                Some("sets an executable permission")
-            } else if s.cmd_other.is_some() {
-                Some("runs a program")
-            } else {
-                None
-            };
-            if let Some(exec) = exec {
+            let sink = s.dropper.map(|(_, how)| how).or_else(|| {
+                (s.perm_on_payload.is_some() && s.exec_perm.is_some())
+                    .then_some("writes them to a file and makes that file executable")
+            });
+            if let Some(sink) = sink {
+                keep_min(&mut dropper, *at);
                 findings.push(out.finding(
                     &DECODE_EXEC,
                     Severity::Critical,
                     *at,
                     format!(
-                        "{label} decodes or embeds bytes ({what}) and {exec}: the pattern of a \
+                        "{label} decodes or embeds bytes ({what}) and {sink}: the pattern of a \
                          dropper that writes and runs a hidden program."
                     ),
                 ));
@@ -1809,52 +2295,67 @@ fn evaluate(scopes: Vec<Scope>, where_: Where, out: &Output<'_>) -> Vec<Finding>
             ));
         }
 
-        let reads_files = s.fs_read.is_some() || s.dir_walk.is_some();
-        let hunt = if let Some(at) = s.b58_regex_key {
-            Some((
+        for (at, what) in [&s.dir_walk, &s.bulk_read].into_iter().flatten() {
+            keep_first(&mut traversal, *at, what);
+        }
+        if let Some(at) = s.b58_decode {
+            keep_first(&mut base58, at, &format!("{label} decodes base58"));
+        }
+        if let Some(at) = s.b58_regex_key {
+            keep_first(
+                &mut base58,
                 at,
-                "a regex for 87-88 base58 characters, the length of a Solana secret key",
-            ))
-        } else if reads_files {
-            s.b58_decode
-                .map(|at| (at, "base58 decoding in a function that reads files"))
-                .or_else(|| {
-                    s.b58_regex_any
-                        .map(|at| (at, "a base58 regex in a function that reads files"))
-                })
-        } else {
-            None
-        };
-        if let Some((at, why)) = hunt {
-            steal = Some(steal.map_or(at, |p| p.min(at)));
-            findings.push(out.finding(
-                &KEY_HUNT,
-                Severity::High,
-                at,
-                format!("{label} hunts for base58 private keys: {why}."),
-            ));
+                &format!(
+                    "{label} holds a regex for 87-88 base58 characters, the length of a Solana \
+                     secret key"
+                ),
+            );
         }
     }
 
+    // Key hunting: base58 decoding or a key-length regex in a file that walks directories or
+    // reads files in bulk. Decoding one string the user passes is not hunting.
+    let hunt = match (&base58, &traversal) {
+        (Some((at, why)), Some((walk_at, walk))) => {
+            findings.push(out.finding(
+                &KEY_HUNT,
+                Severity::High,
+                *at,
+                format!(
+                    "{why}, and this file walks directories or reads files in bulk ({walk}, \
+                     line {}): together, the pattern of code that hunts for private keys.",
+                    walk_at.line
+                ),
+            ));
+            Some(*at)
+        }
+        _ => None,
+    };
+
     let mut reasons: Vec<String> = Vec::new();
     let mut anchors: Vec<Pos> = Vec::new();
-    if let (Some(at), Some((_, net))) = (steal, &net_any) {
-        reasons.push(format!(
-            "it reads wallet keys or credentials, or hunts for keys, and uses the network ({net})"
-        ));
-        anchors.push(at);
+    if let Some((_, net)) = &net_any {
+        let steal = [secret_read, hunt].into_iter().flatten().min();
+        match (build, steal, hunt) {
+            (true, Some(at), _) => {
+                reasons.push(format!(
+                    "{place} reads wallet keys or credentials, or hunts for keys, and uses the \
+                     network ({net})"
+                ));
+                anchors.push(at);
+            }
+            (false, _, Some(at)) => {
+                reasons.push(format!(
+                    "it hunts for private keys and uses the network ({net})"
+                ));
+                anchors.push(at);
+            }
+            _ => {}
+        }
     }
-    if build {
-        if let Some((at, net)) = &net_any {
-            reasons.push(format!("{place} uses the network ({net})"));
-            anchors.push(*at);
-        }
-        if let Some((at, prog)) = &build_cmd {
-            reasons.push(format!(
-                "{place} runs {prog}, which is not a toolchain program"
-            ));
-            anchors.push(*at);
-        }
+    if let Some(at) = dropper {
+        reasons.push("it decodes or embeds bytes and executes them (PG-RUST-050)".into());
+        anchors.push(at);
     }
     if let Some(at) = anchors.into_iter().min() {
         findings.push(out.finding(
@@ -1862,6 +2363,17 @@ fn evaluate(scopes: Vec<Scope>, where_: Where, out: &Output<'_>) -> Vec<Finding>
             Severity::Critical,
             at,
             format!("Critical combination in this file: {}.", reasons.join("; ")),
+        ));
+    } else if let (false, Some(at), Some((_, net))) = (build, secret_read, &net_any) {
+        findings.push(out.finding(
+            &COMBINATION_RUNTIME,
+            Severity::High,
+            at,
+            format!(
+                "this runtime file reads a wallet key or credential file and uses the network \
+                 ({net}). Wallet CLIs and clients do this; check that the key bytes never reach \
+                 a network call."
+            ),
         ));
     }
 

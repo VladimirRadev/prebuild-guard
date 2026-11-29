@@ -3,30 +3,35 @@
 # PG-SOL-001, 004 and 005 apply to code files only, so a README or an Anchor.toml that names
 # the usual keypair path is not reported. PG-SOL-002 and 003 apply to every text file except
 # Cargo.lock and package-lock.json, whose checksums and integrity hashes are not keys.
+#
+# Severities follow what legitimate Solana repositories contain: the keypair path is in every
+# CLI (Info), test files are full of 88-character transaction signatures (Low), and Anchor
+# projects commit test and deploy keypair files (Low). Theft is reported by the analyzers,
+# which combine a key read with network use.
 
 [[rule]]
 id = "PG-SOL-001"
 title = "Solana keypair path"
-severity = "medium"
+severity = "info"
 kinds = ["rust_source", "build_rs", "java_script", "type_script", "shell", "power_shell", "python", "package_json", "git_hook", "vscode_tasks", "devcontainer"]
 pattern = '\.config[/\\]+solana|(?i:solana)[^\n]{0,80}\bid\.json|\bid\.json[^\n]{0,80}(?i:solana)'
-message = "Code names the Solana CLI keypair file (~/.config/solana/id.json). Check that the file is only read when the user passes it and is never sent anywhere."
+message = "Code names the Solana CLI keypair file (~/.config/solana/id.json). Every Solana CLI does this; check that the file is only read when the user passes it and is never sent anywhere."
 
 [[rule]]
 id = "PG-SOL-002"
 title = "Base58 string the length of a Solana secret key"
-severity = "high"
+severity = "low"
 kinds = ["rust_source", "build_rs", "cargo_toml", "package_json", "java_script", "type_script", "shell", "power_shell", "python", "git_hook", "git_config", "git_attributes", "git_modules", "vscode_tasks", "vscode_settings", "devcontainer", "text"]
 pattern = '(?m)(?:^|[^0-9A-Za-z+/_\n-])[1-9A-HJ-NP-Za-km-z]{87,88}(?:$|[^0-9A-Za-z+/=_\n-])'
-message = "A standalone base58 string of 87-88 characters is the encoding of a 64-byte Solana secret key. A committed private key is compromised; code that carries one may be a drop target or a test of stolen material."
+message = "A standalone base58 string of 87-88 characters encodes 64 bytes: a Solana secret key, or a transaction signature, which has the same length and is common in tests and logs. If it is a secret key, the key is compromised."
 
 [[rule]]
 id = "PG-SOL-003"
 title = "Array of 64 bytes in the Solana keypair-file format"
-severity = "high"
+severity = "low"
 kinds = ["rust_source", "build_rs", "cargo_toml", "package_json", "java_script", "type_script", "shell", "power_shell", "python", "git_hook", "git_config", "git_attributes", "git_modules", "vscode_tasks", "vscode_settings", "devcontainer", "text"]
 pattern = '\[\s*(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\s*,\s*){63}(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\s*,?\s*\]'
-message = "A list of exactly 64 numbers from 0 to 255 is the format of a Solana keypair file (id.json): the secret key followed by the public key."
+message = "A list of exactly 64 numbers from 0 to 255 is the format of a Solana keypair file (id.json): the secret key followed by the public key. Anchor projects often commit test or deploy keypairs; such a key must never hold funds."
 
 [[rule]]
 id = "PG-SOL-004"

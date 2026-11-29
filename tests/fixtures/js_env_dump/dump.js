@@ -1,4 +1,4 @@
-// Inert test fixture for prebuild-guard: everything below is inside a comment and never runs.
-/*
-const blob = JSON.stringify(process.env);
-*/
+// Inert test fixture for prebuild-guard: the code below is dead code inside `if (false)`.
+if (false) {
+  const blob = JSON.stringify(process.env);
+}
