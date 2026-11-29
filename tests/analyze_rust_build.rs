@@ -247,6 +247,158 @@ fn more_toolchain_programs_are_info() {
 }
 
 #[test]
+fn legitimate_build_script_programs_are_info_or_medium() {
+    // libc 0.2.191 build.rs:397 / :558 / :585 and ring 0.17.14 build.rs:639.
+    let f = run("rust_build_probes/build.rs", "build.rs", FileKind::BuildRs);
+    let info: Vec<_> = with_id(&f, "PG-RUST-020")
+        .iter()
+        .map(|x| x.location.line.unwrap())
+        .collect();
+    assert_eq!(info, vec![12, 28, 39], "{:?}", ids(&f));
+    assert!(with_id(&f, "PG-RUST-020")
+        .iter()
+        .all(|x| x.severity == Severity::Info));
+    // `wrapper` is bound by a match on env RUSTC_WRAPPER (line 14), in the same function.
+    let probe = with_id(&f, "PG-RUST-020")[1];
+    assert!(probe.message.contains("system probe"), "{}", probe.message);
+    let chosen = one(&f, "PG-RUST-023");
+    assert_eq!(chosen.severity, Severity::Medium);
+    assert_eq!(chosen.location.line, Some(44));
+    assert!(
+        chosen.message.contains("command_name"),
+        "{}",
+        chosen.message
+    );
+    none(&f, "PG-RUST-021");
+    none(&f, "PG-RUST-100");
+    assert_eq!(max_severity(&f), Some(Severity::Medium), "{:?}", ids(&f));
+
+    // The wrapper alone, as its own function, is Info.
+    let wrapper = "use std::process::Command;
+fn w() {
+    if let Some(w) = std::env::var_os(\"RUSTC_WRAPPER\") {
+        let _ = Command::new(w).status();
+    }
+}
+";
+    let f = run_build_script(wrapper);
+    assert_eq!(one(&f, "PG-RUST-020").severity, Severity::Info);
+    assert_eq!(f.len(), 1, "{:?}", ids(&f));
+}
+
+#[test]
+fn toolchain_environment_variables_and_constants_are_info() {
+    let mut text = String::from("use std::env;\nuse std::process::Command;\n");
+    let vars = [
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "CARGO",
+        "CXX",
+        "AR",
+        "LD",
+        "NASM",
+        "PERL",
+    ];
+    for (i, v) in vars.iter().enumerate() {
+        text.push_str(&format!(
+            "fn f{i}() {{ let _ = Command::new(env::var(\"{v}\").unwrap()).status(); }}\n"
+        ));
+    }
+    for (i, p) in ["emcc", "em++", "perl", "nasm", "emcc.bat"]
+        .iter()
+        .enumerate()
+    {
+        text.push_str(&format!(
+            "fn p{i}() {{ let _ = Command::new(\"{p}\").status(); }}\n"
+        ));
+    }
+    text.push_str(
+        "const NASM: &str = \"nasm\";\nfn c() { let _ = Command::new(NASM).status(); }\n",
+    );
+    let f = run_build_script(&text);
+    assert_eq!(
+        with_id(&f, "PG-RUST-020").len(),
+        vars.len() + 6,
+        "{:?}",
+        ids(&f)
+    );
+    assert_eq!(max_severity(&f), Some(Severity::Info), "{:?}", ids(&f));
+}
+
+#[test]
+fn system_probes_are_info() {
+    for probe in [
+        "freebsd-version",
+        "uname",
+        "sw_vers",
+        "getconf",
+        "/usr/bin/uname",
+    ] {
+        let text = format!(
+            "fn probe() {{ let _ = std::process::Command::new(\"{probe}\").arg(\"-r\").output(); }}\n"
+        );
+        let f = run_build_script(&text);
+        let info = one(&f, "PG-RUST-020");
+        assert_eq!(info.severity, Severity::Info, "{probe}");
+        assert!(info.message.contains("system probe"), "{}", info.message);
+        assert_eq!(f.len(), 1, "{probe}: {:?}", ids(&f));
+    }
+}
+
+#[test]
+fn a_program_chosen_at_run_time_is_medium_and_literals_stay_high() {
+    // Not a literal and not from a toolchain variable or constant: Medium.
+    for program in [
+        "command_name",
+        "std::env::var(\"SHELL\").unwrap()",
+        "String::from_utf8(bytes).unwrap()",
+    ] {
+        let text = format!(
+            "fn run(command_name: &std::path::Path, bytes: Vec<u8>) {{\n    let _ = std::process::Command::new({program}).status();\n}}\n"
+        );
+        let f = run_build_script(&text);
+        let chosen = one(&f, "PG-RUST-023");
+        assert_eq!(chosen.severity, Severity::Medium, "{program}");
+        none(&f, "PG-RUST-021");
+    }
+    // A literal non-toolchain program stays High, also through a binding or a constant, and
+    // also as the fallback of a toolchain variable.
+    for (decl, program) in [
+        ("", "\"bash\""),
+        ("", "\"powershell\""),
+        ("", "\"curl\""),
+        ("let sh = \"sh\";", "sh"),
+        (
+            "let sh = if cfg!(windows) { \"cmd\" } else { \"sh\" };",
+            "sh",
+        ),
+        ("", "SHELL_PROGRAM"),
+        (
+            "",
+            "std::env::var(\"CC\").unwrap_or_else(|_| \"sh\".to_string())",
+        ),
+        ("", "format!(\"/bin/{}\", \"sh\")"),
+    ] {
+        let text = format!(
+            "const SHELL_PROGRAM: &str = \"sh\";\nfn run() {{\n    {decl}\n    let _ = std::process::Command::new({program}).status();\n}}\n"
+        );
+        let f = run_build_script(&text);
+        let cmd = one(&f, "PG-RUST-021");
+        assert_eq!(cmd.severity, Severity::High, "{decl} {program}");
+        none(&f, "PG-RUST-023");
+    }
+    // libc::system at build time stays High.
+    let f = run_build_script("fn main() { unsafe { libc::system(c\"id\".as_ptr()); } }");
+    assert_eq!(one(&f, "PG-RUST-021").severity, Severity::High);
+    // Runtime code: every spawn is PG-RUST-022 Low, whatever the program.
+    let f = run_runtime(
+        "fn run(p: &std::path::Path) { let _ = std::process::Command::new(p).status(); }",
+    );
+    assert_eq!(one(&f, "PG-RUST-022").severity, Severity::Low);
+    none(&f, "PG-RUST-023");
+}
+
+#[test]
 fn shell_in_build_script_is_high_without_a_critical() {
     let f = run(
         "rust_command_shell_build/build.rs",
@@ -401,7 +553,7 @@ fn decode_then_execute_is_critical() {
     let dropper = one(&f, "PG-RUST-050");
     assert_eq!(dropper.severity, Severity::Critical);
     assert_eq!(dropper.location.line, Some(10), "the .decode(...) call");
-    // The program it runs is computed, so it is not a known toolchain program.
+    // The program path is built from the literal "stage2", which is not a toolchain program.
     assert_eq!(one(&f, "PG-RUST-021").severity, Severity::High);
     let combo = one(&f, "PG-RUST-100");
     assert_eq!(combo.severity, Severity::Critical);
@@ -804,6 +956,7 @@ fn rules_list_every_emitted_id_with_its_highest_severity() {
             ("PG-RUST-020", Severity::Info),
             ("PG-RUST-021", Severity::High),
             ("PG-RUST-022", Severity::Low),
+            ("PG-RUST-023", Severity::Medium),
             ("PG-RUST-030", Severity::Medium),
             ("PG-RUST-031", Severity::High),
             ("PG-RUST-040", Severity::High),

@@ -78,18 +78,31 @@ const NET_RUNTIME: RustRule = RustRule {
 const CMD_TOOLCHAIN: RustRule = RustRule {
     id: "PG-RUST-020",
     severity: Severity::Info,
-    title: "Build-time code runs a toolchain program",
+    title: "Build-time code runs a toolchain program or system probe",
     description: "Build-time code runs rustc, cargo, rustup, cc, c++, clang, gcc, ar, ld, lld, \
-                  link, cl, pkg-config, cmake, make, git, perl, nasm, protoc, xcrun, windres or \
-                  rc, or a program named by a toolchain environment variable such as RUSTC or CC.",
+                  link, cl, pkg-config, cmake, make, git, perl, nasm, protoc, xcrun, windres, rc, \
+                  emcc or em++; a program named by a toolchain environment variable (RUSTC, \
+                  RUSTC_WRAPPER, RUSTC_WORKSPACE_WRAPPER, CARGO, CC, CXX, AR, LD, NASM, PERL, \
+                  ...) or by a constant holding such a name; or a system probe (freebsd-version, \
+                  uname, sw_vers, getconf).",
 };
 const CMD_OTHER: RustRule = RustRule {
     id: "PG-RUST-021",
     severity: Severity::High,
     title: "Build-time code runs a non-toolchain program",
-    description: "Build-time code runs a program that is not a known toolchain program (for \
-                  example sh, bash, cmd, powershell, curl or wget), or a program whose name is \
-                  computed at build time. Common in -sys crates that run ./configure.",
+    description: "Build-time code runs a program named by a string literal (directly, through a \
+                  local binding or a constant) that is not a toolchain program or system probe, \
+                  for example sh, bash, cmd, powershell, curl or wget, or calls libc/nix system \
+                  or exec. Common in -sys crates that run sh ./configure.",
+};
+const CMD_CHOSEN: RustRule = RustRule {
+    id: "PG-RUST-023",
+    severity: Severity::Medium,
+    title: "Build-time code runs a program chosen at run time",
+    description: "Build-time code runs a program whose name is not a string literal and does \
+                  not come from a toolchain environment variable or a constant: a function \
+                  parameter, another environment variable, or a computed value. Build scripts \
+                  that pick perl or nasm elsewhere do this; check where the name comes from.",
 };
 const CMD_RUNTIME: RustRule = RustRule {
     id: "PG-RUST-022",
@@ -185,12 +198,13 @@ const COMBINATION_RUNTIME: RustRule = RustRule {
                   never reach a network call.",
 };
 
-const ALL_RULES: [&RustRule; 15] = [
+const ALL_RULES: [&RustRule; 16] = [
     &NET_BUILD,
     &NET_RUNTIME,
     &CMD_TOOLCHAIN,
     &CMD_OTHER,
     &CMD_RUNTIME,
+    &CMD_CHOSEN,
     &SECRET_PATH,
     &SECRET_READ,
     &ENV_ITER,
@@ -445,7 +459,8 @@ fn parse_and_collect(out: &Output<'_>, where_: Where) -> Vec<Finding> {
         Err(e) => return out.parse_failed(pos(e.span()), &e.to_string()),
     };
     let imports = Imports::from_file(&file);
-    let mut collector = Collector::new(&imports);
+    let consts = collect_consts(&file, &imports);
+    let mut collector = Collector::new(&imports, &consts);
     collector.visit_file(&file);
     evaluate(collector.finish(), where_, out)
 }
@@ -636,7 +651,7 @@ const NET_CRATES: [&str; 7] = [
     "lettre",
 ];
 
-const TOOLCHAIN_PROGRAMS: [&str; 24] = [
+const TOOLCHAIN_PROGRAMS: [&str; 26] = [
     "rustc",
     "cargo",
     "rustup",
@@ -661,11 +676,18 @@ const TOOLCHAIN_PROGRAMS: [&str; 24] = [
     "link",
     "windres",
     "rc",
+    "emcc",
+    "em++",
 ];
 
-const TOOLCHAIN_ENV: [&str; 17] = [
+/// Programs that build scripts run to learn about the host system.
+const SYSTEM_PROBES: [&str; 4] = ["freebsd-version", "uname", "sw_vers", "getconf"];
+
+const TOOLCHAIN_ENV: [&str; 19] = [
     "RUSTC",
     "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "LD",
     "RUSTDOC",
     "CC",
     "CXX",
@@ -814,14 +836,25 @@ fn is_command_new(segs: &[String], imports: &Imports) -> bool {
     n == 2 && !imports.glob_roots.contains("clap")
 }
 
-fn is_toolchain_program(s: &str) -> bool {
+/// The file name of a program, lower case, without `.exe`, `.bat` or `.cmd`.
+fn program_base(s: &str) -> String {
     let base = s
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or(s)
         .to_ascii_lowercase();
-    let base = base.strip_suffix(".exe").unwrap_or(&base);
-    TOOLCHAIN_PROGRAMS.contains(&base)
+    [".exe", ".bat", ".cmd"]
+        .iter()
+        .find_map(|ext| base.strip_suffix(ext))
+        .map_or(base.clone(), str::to_string)
+}
+
+fn is_toolchain_program(s: &str) -> bool {
+    TOOLCHAIN_PROGRAMS.contains(&program_base(s).as_str())
+}
+
+fn is_system_probe(s: &str) -> bool {
+    SYSTEM_PROBES.contains(&program_base(s).as_str())
 }
 
 fn is_toolchain_env(name: &str) -> bool {
@@ -1034,8 +1067,15 @@ impl<'ast> Visit<'ast> for ArgProbe<'_> {
         visit::visit_expr_call(self, node);
     }
 
+    /// The message of `expect(..)` is not a value.
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
-        self.info.idents.push(node.method.to_string());
+        let name = node.method.to_string();
+        if matches!(name.as_str(), "expect" | "expect_err") {
+            self.info.idents.push(name);
+            self.visit_expr(&node.receiver);
+            return;
+        }
+        self.info.idents.push(name);
         visit::visit_expr_method_call(self, node);
     }
 
@@ -1056,6 +1096,13 @@ impl<'ast> Visit<'ast> for ArgProbe<'_> {
             }
             return;
         }
+        // Conditions and messages are not values.
+        if name
+            .as_deref()
+            .is_some_and(|n| NON_VALUE_MACROS.contains(&n))
+        {
+            return;
+        }
         match node.parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated) {
             Ok(exprs) => {
                 for e in &exprs {
@@ -1069,6 +1116,25 @@ impl<'ast> Visit<'ast> for ArgProbe<'_> {
         }
     }
 }
+
+/// Macros whose string literals are conditions or messages, never a value of the expression.
+const NON_VALUE_MACROS: [&str; 15] = [
+    "cfg",
+    "panic",
+    "unreachable",
+    "todo",
+    "unimplemented",
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "println",
+    "eprintln",
+    "print",
+    "eprint",
+];
 
 /// The value of the first token when it is a string literal.
 fn first_lit_str(ts: TokenStream) -> Option<String> {
@@ -1177,32 +1243,144 @@ fn receiver_idents(imports: &Imports, e: &Expr, out: &mut Vec<String>) {
     }
 }
 
-/// The program a `Command::new(..)` call runs: Ok(toolchain program) or Err(other program).
-fn classify_program(info: &ArgInfo, bindings: &HashSet<String>) -> Result<String, String> {
-    if let Some(first) = info.strs.first() {
-        if let Some(bad) = info.strs.iter().find(|s| !is_toolchain_program(s)) {
-            return Err(format!("\"{bad}\""));
-        }
-        return Ok(format!("\"{first}\""));
-    }
-    if info.toolchain_env {
-        return Ok("a program named by a toolchain environment variable".into());
-    }
-    if let Some(b) = info.idents.iter().find(|i| bindings.contains(*i)) {
-        return Ok(format!(
-            "`{b}`, a program named by a toolchain environment variable or literal"
-        ));
-    }
-    Err("a program whose name is computed at build time".into())
+/// What kind of program a `Command::new(..)` runs, from the least to the most severe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ProgramKind {
+    /// A toolchain program: PG-RUST-020.
+    Toolchain,
+    /// A system probe: PG-RUST-020.
+    Probe,
+    /// Not a literal and not from a toolchain variable or constant: PG-RUST-023.
+    Chosen,
+    /// A literal non-toolchain program, or libc/nix system/exec: PG-RUST-021.
+    Literal,
 }
 
-fn is_toolchain_source(info: &ArgInfo, bindings: &HashSet<String>) -> bool {
-    info.toolchain_env
-        || (!info.strs.is_empty() && info.strs.iter().all(|s| is_toolchain_program(s)))
-        || info
-            .idents
-            .iter()
-            .any(|i| bindings.contains(i) || i == "get_compiler")
+/// A classified program and how a finding describes it.
+#[derive(Debug, Clone)]
+struct Program {
+    kind: ProgramKind,
+    what: String,
+}
+
+impl Program {
+    fn new(kind: ProgramKind, what: impl Into<String>) -> Self {
+        Self {
+            kind,
+            what: what.into(),
+        }
+    }
+}
+
+/// File-level `const` / `static` names and the string literals of their values.
+type Consts = HashMap<String, Vec<String>>;
+
+fn collect_consts(file: &syn::File, imports: &Imports) -> Consts {
+    struct ConstCollector<'i> {
+        imports: &'i Imports,
+        consts: Consts,
+    }
+    impl ConstCollector<'_> {
+        fn add(&mut self, name: &syn::Ident, value: &Expr) {
+            let strs = arg_info(self.imports, [value]).strs;
+            if !strs.is_empty() {
+                self.consts.insert(name.to_string(), strs);
+            }
+        }
+    }
+    impl<'ast> Visit<'ast> for ConstCollector<'_> {
+        fn visit_item_const(&mut self, node: &'ast syn::ItemConst) {
+            self.add(&node.ident, &node.expr);
+        }
+        fn visit_item_static(&mut self, node: &'ast syn::ItemStatic) {
+            self.add(&node.ident, &node.expr);
+        }
+        fn visit_impl_item_const(&mut self, node: &'ast syn::ImplItemConst) {
+            self.add(&node.ident, &node.expr);
+        }
+    }
+    let mut c = ConstCollector {
+        imports,
+        consts: Consts::new(),
+    };
+    c.visit_file(file);
+    c.consts
+}
+
+/// Classify the string literals a program name is made of: Toolchain when every one is a
+/// toolchain program, Probe when every one is a toolchain program or system probe, else Literal.
+fn classify_literals(strs: &[String]) -> Program {
+    if let Some(bad) = strs
+        .iter()
+        .find(|s| !is_toolchain_program(s) && !is_system_probe(s))
+    {
+        return Program::new(ProgramKind::Literal, format!("\"{bad}\""));
+    }
+    match strs.iter().find(|s| is_system_probe(s)) {
+        Some(probe) => Program::new(ProgramKind::Probe, format!("\"{probe}\", a system probe")),
+        None => Program::new(
+            ProgramKind::Toolchain,
+            format!("\"{}\", a toolchain program", strs[0]),
+        ),
+    }
+}
+
+/// The program an expression names, from its string literals (with constants resolved), a
+/// toolchain environment variable, or local bindings classified earlier.
+fn classify_program(
+    info: &ArgInfo,
+    bindings: &HashMap<String, Program>,
+    consts: &Consts,
+) -> Program {
+    let mut strs = info.strs.clone();
+    for id in &info.idents {
+        if let Some(values) = consts.get(id) {
+            strs.extend(values.iter().cloned());
+        }
+    }
+    if !strs.is_empty() {
+        return classify_literals(&strs);
+    }
+    if info.toolchain_env {
+        return Program::new(
+            ProgramKind::Toolchain,
+            "a toolchain program named by an environment variable",
+        );
+    }
+    let bound = info
+        .idents
+        .iter()
+        .filter_map(|i| bindings.get(i).map(|p| (i, p)))
+        .max_by_key(|(_, p)| p.kind);
+    if let Some((name, p)) = bound {
+        return Program::new(p.kind, format!("`{name}` ({})", p.what));
+    }
+    if info.idents.iter().any(|i| i == "get_compiler") {
+        return Program::new(
+            ProgramKind::Toolchain,
+            "the compiler chosen by the cc crate",
+        );
+    }
+    let what = info
+        .idents
+        .first()
+        .map_or("a computed program name".to_string(), |i| format!("`{i}`"));
+    Program::new(ProgramKind::Chosen, what)
+}
+
+/// Every name a pattern binds.
+fn pattern_names(pat: &syn::Pat) -> Vec<String> {
+    #[derive(Default)]
+    struct Names(Vec<String>);
+    impl<'ast> Visit<'ast> for Names {
+        fn visit_pat_ident(&mut self, node: &'ast syn::PatIdent) {
+            self.0.push(node.ident.to_string());
+            visit::visit_pat_ident(self, node);
+        }
+    }
+    let mut n = Names::default();
+    n.visit_pat(pat);
+    n.0
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1356,8 +1534,12 @@ impl<'ast> Visit<'ast> for MarkerProbe {
 struct Scope {
     label: String,
     net: Option<(Pos, String)>,
+    /// PG-RUST-020: a toolchain program or system probe.
     cmd_toolchain: Option<(Pos, String)>,
+    /// PG-RUST-021: a literal non-toolchain program, or libc/nix system/exec.
     cmd_other: Option<(Pos, String)>,
+    /// PG-RUST-023: a program chosen at run time.
+    cmd_chosen: Option<(Pos, String)>,
     secret_strong: Option<(Pos, SecretNeedle)>,
     secret_weak: Option<(Pos, SecretNeedle)>,
     home: Option<Pos>,
@@ -1373,7 +1555,8 @@ struct Scope {
     hook: Option<(Pos, String)>,
     b58_decode: Option<Pos>,
     b58_regex_key: Option<Pos>,
-    toolchain_bindings: HashSet<String>,
+    /// Local names bound to a program name, with its classification.
+    program_bindings: HashMap<String, Program>,
     /// Loops and iterator closures around the current position.
     loop_depth: usize,
     /// Local names bound to decoded or embedded bytes.
@@ -1400,14 +1583,16 @@ fn first<T>(slot: &mut Option<T>, value: T) {
 
 struct Collector<'i> {
     imports: &'i Imports,
+    consts: &'i Consts,
     stack: Vec<Scope>,
     done: Vec<Scope>,
 }
 
 impl<'i> Collector<'i> {
-    fn new(imports: &'i Imports) -> Self {
+    fn new(imports: &'i Imports, consts: &'i Consts) -> Self {
         Self {
             imports,
+            consts,
             stack: vec![Scope {
                 label: "module-level code".into(),
                 ..Scope::default()
@@ -1441,6 +1626,22 @@ impl<'i> Collector<'i> {
 
     fn scope(&self) -> &Scope {
         self.stack.last().expect("module scope is never popped")
+    }
+
+    /// Bind the names of `pat` to the program that `value` names; a value that names no known
+    /// program removes earlier bindings of those names.
+    fn bind_program(&mut self, pat: &syn::Pat, value: &Expr) {
+        let info = arg_info(self.imports, [value]);
+        let consts = self.consts;
+        let s = self.cur();
+        let p = classify_program(&info, &s.program_bindings, consts);
+        for name in pattern_names(pat) {
+            if p.kind == ProgramKind::Chosen {
+                s.program_bindings.remove(&name);
+            } else {
+                s.program_bindings.insert(name, p.clone());
+            }
+        }
     }
 
     /// Whether `e` evaluates to decoded or embedded bytes (or text made from them).
@@ -1690,11 +1891,15 @@ impl<'i> Collector<'i> {
 
     fn on_call(&mut self, segs: &[String], info: &ArgInfo, at: Pos) {
         if is_command_new(segs, self.imports) {
+            let consts = self.consts;
             let s = self.cur();
-            match classify_program(info, &s.toolchain_bindings) {
-                Ok(prog) => first(&mut s.cmd_toolchain, (at, prog)),
-                Err(prog) => first(&mut s.cmd_other, (at, prog)),
-            }
+            let p = classify_program(info, &s.program_bindings, consts);
+            let slot = match p.kind {
+                ProgramKind::Toolchain | ProgramKind::Probe => &mut s.cmd_toolchain,
+                ProgramKind::Chosen => &mut s.cmd_chosen,
+                ProgramKind::Literal => &mut s.cmd_other,
+            };
+            first(slot, (at, p.what));
         }
         if is_env_read(segs) {
             if let Some(name) = &info.first_str {
@@ -2044,6 +2249,25 @@ impl<'ast> Visit<'ast> for Collector<'_> {
         self.cur().loop_depth -= 1;
     }
 
+    /// The names bound by the arms of `match env::var_os("RUSTC_WRAPPER") { Some(w) => .. }`
+    /// name the program the matched value names.
+    fn visit_expr_match(&mut self, node: &'ast syn::ExprMatch) {
+        for a in &node.attrs {
+            self.visit_attribute(a);
+        }
+        self.visit_expr(&node.expr);
+        for arm in &node.arms {
+            self.bind_program(&arm.pat, &node.expr);
+            self.visit_arm(arm);
+        }
+    }
+
+    /// `if let` / `while let`: the bound names name the program the value names.
+    fn visit_expr_let(&mut self, node: &'ast syn::ExprLet) {
+        self.bind_program(&node.pat, &node.expr);
+        visit::visit_expr_let(self, node);
+    }
+
     fn visit_expr_assign(&mut self, node: &'ast syn::ExprAssign) {
         if let Expr::Path(p) = &*node.left {
             if let Some(id) = p.path.get_ident() {
@@ -2057,16 +2281,15 @@ impl<'ast> Visit<'ast> for Collector<'_> {
     }
 
     fn visit_local(&mut self, node: &'ast syn::Local) {
+        if let Some(init) = &node.init {
+            self.bind_program(&node.pat, &init.expr);
+        }
         if let (Some(name), Some(init)) = (pat_ident(&node.pat), &node.init) {
             let e = &*init.expr;
-            let info = arg_info(self.imports, [e]);
             let tainted = self.tainted(e);
             let handle = self.file_target(e);
             let command = self.is_command_chain(e);
             let s = self.cur();
-            if is_toolchain_source(&info, &s.toolchain_bindings) {
-                s.toolchain_bindings.insert(name.clone());
-            }
             // A new binding shadows the old one.
             if tainted {
                 s.tainted.insert(name.clone());
@@ -2165,7 +2388,7 @@ fn evaluate(scopes: Vec<Scope>, where_: Where, out: &Output<'_>) -> Vec<Finding>
                     &CMD_TOOLCHAIN,
                     Severity::Info,
                     *at,
-                    format!("{label} of {place} runs {prog}, a toolchain program."),
+                    format!("{label} of {place} runs {prog}."),
                 ));
             }
             if let Some((at, prog)) = &s.cmd_other {
@@ -2179,8 +2402,20 @@ fn evaluate(scopes: Vec<Scope>, where_: Where, out: &Output<'_>) -> Vec<Finding>
                     ),
                 ));
             }
+            if let Some((at, prog)) = &s.cmd_chosen {
+                findings.push(out.finding(
+                    &CMD_CHOSEN,
+                    Severity::Medium,
+                    *at,
+                    format!(
+                        "{label} of {place} runs {prog}, a program chosen at run time: the \
+                         name is not a string literal and does not come from a toolchain \
+                         environment variable or a constant. Check where it comes from."
+                    ),
+                ));
+            }
         } else {
-            let spawn = [&s.cmd_toolchain, &s.cmd_other]
+            let spawn = [&s.cmd_toolchain, &s.cmd_other, &s.cmd_chosen]
                 .into_iter()
                 .flatten()
                 .min_by_key(|(at, _)| *at);
