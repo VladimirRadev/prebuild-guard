@@ -1,0 +1,7 @@
+// Inert test fixture for prebuild-guard.
+{
+  "name": "fixture",
+  "image": "example.invalid/fixture:latest",
+  "initializeCommand": "echo inert-fixture",
+  "postCreateCommand": ["echo", "inert-fixture"],
+}

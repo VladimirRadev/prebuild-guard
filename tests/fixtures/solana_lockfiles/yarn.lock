@@ -1,0 +1,5 @@
+# Inert test fixture for prebuild-guard.
+fixture@^1.0.0:
+  version "1.0.0"
+  integrity sha512-FakeKeyDoNotUseFakeKeyDoNotUseFakeKeyDoNotUseFakeKeyDoNotUseFakeKeyDoNotUseFakeKeyDoNotU==
+  integrity sha512-FakeKeyDoNotUseFakeKeyDoNotUseFakeKeyDoN+FakeKeyDoNotUseFakeKeyDoNotUseFakeKeyDoNotUse==

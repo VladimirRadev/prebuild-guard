@@ -1,0 +1,11 @@
+# Synthetic, inert test fixture for prebuild-guard. It is packed into a fake .crate archive by
+# tests/deps_scan.rs and scanned as text. It is never built.
+[package]
+name = "pgfake-evil"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+publish = false
+
+[lib]
+path = "src/lib.rs"

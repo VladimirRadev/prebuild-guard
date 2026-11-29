@@ -1,0 +1,3 @@
+#!/bin/sh
+# Inert test fixture for prebuild-guard: an active hook that does nothing.
+exit 0

@@ -1,0 +1,15 @@
+# Synthetic lock file in the old version-1 format. Every package and checksum is fake.
+[[package]]
+name = "pgfake-old"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "pgfake-root"
+version = "0.1.0"
+dependencies = [
+ "pgfake-old 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+]
+
+[metadata]
+"checksum pgfake-old 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)" = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
