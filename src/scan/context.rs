@@ -58,8 +58,14 @@ pub struct Manifests {
     pub forced_files: Vec<String>,
 }
 
-/// Read every manifest among `entries` (files under `root`).
-pub fn collect(root: &Path, entries: &[Entry], max_file_bytes: u64) -> Manifests {
+/// Read every manifest among `entries` (files under `root`). Manifests are read up to
+/// `manifest_bytes`; Rust files followed from build scripts up to `max_file_bytes`.
+pub fn collect(
+    root: &Path,
+    entries: &[Entry],
+    max_file_bytes: u64,
+    manifest_bytes: u64,
+) -> Manifests {
     let files: HashSet<&str> = entries
         .iter()
         .filter(|e| e.kind == EntryKind::File)
@@ -78,7 +84,7 @@ pub fn collect(root: &Path, entries: &[Entry], max_file_bytes: u64) -> Manifests
         let (dir, name) = split(&e.rel);
         match name {
             "Cargo.toml" => {
-                let doc = read_limited(&e.abs, max_file_bytes)
+                let doc = read_limited(&e.abs, manifest_bytes)
                     .and_then(|t| t.parse::<toml::Table>().ok());
                 let Some(doc) = doc else {
                     // Unreadable manifest: assume the usual build script runs.
@@ -105,7 +111,7 @@ pub fn collect(root: &Path, entries: &[Entry], max_file_bytes: u64) -> Manifests
                 build_scripts.extend(scripts.into_iter().filter(|s| exists(s)));
             }
             "package.json" => {
-                let Some(text) = read_limited(&e.abs, max_file_bytes) else {
+                let Some(text) = read_limited(&e.abs, manifest_bytes) else {
                     continue;
                 };
                 for body in lifecycle_bodies(&text) {
@@ -113,7 +119,7 @@ pub fn collect(root: &Path, entries: &[Entry], max_file_bytes: u64) -> Manifests
                 }
             }
             "tasks.json" if split(dir).1 == ".vscode" => {
-                let Some(json) = read_jsonc(&e.abs, max_file_bytes) else {
+                let Some(json) = read_jsonc(&e.abs, manifest_bytes) else {
                     continue;
                 };
                 let workspace = split(dir).0;
@@ -137,7 +143,7 @@ pub fn collect(root: &Path, entries: &[Entry], max_file_bytes: u64) -> Manifests
                 let Some(project) = devcontainer_project_dir(&e.rel) else {
                     continue;
                 };
-                let Some(json) = read_jsonc(&e.abs, max_file_bytes) else {
+                let Some(json) = read_jsonc(&e.abs, manifest_bytes) else {
                     continue;
                 };
                 for key in DEVCONTAINER_COMMANDS {
@@ -731,7 +737,7 @@ mod tests {
                 ("bad/build.rs", "fn main() {}\n"),
             ],
         );
-        let m = collect(dir.path(), &list, 1_000_000);
+        let m = collect(dir.path(), &list, 1_000_000, 1_000_000);
         assert_eq!(m.proc_macro_dirs, vec!["".to_string(), "m".to_string()]);
         assert!(m.build_scripts.contains("gen/b.rs"));
         assert!(m.build_scripts.contains("bad/build.rs"));
@@ -781,7 +787,7 @@ mod tests {
                 ("shared/s.rs", ""),
             ],
         );
-        let m = collect(dir.path(), &list, 1_000_000);
+        let m = collect(dir.path(), &list, 1_000_000, 1_000_000);
         assert_eq!(
             m.build_time_files,
             vec![
@@ -832,7 +838,7 @@ mod tests {
                 ),
             ],
         );
-        let m = collect(dir.path(), &list, 1_000_000);
+        let m = collect(dir.path(), &list, 1_000_000, 1_000_000);
         assert_eq!(
             m.lifecycle_script_targets,
             vec!["pkg/c.js", "pkg/scripts/a.js", "tools/b.sh"]
@@ -858,7 +864,7 @@ mod tests {
                 ("e.js", ""),
             ],
         );
-        let m = collect(dir.path(), &list, 1_000_000);
+        let m = collect(dir.path(), &list, 1_000_000, 1_000_000);
         assert_eq!(
             m.lifecycle_script_targets,
             vec!["e.js", "s/a.js", "s/b.cjs", "s/c.mjs", "s/d/index.js"]
@@ -893,7 +899,7 @@ mod tests {
                 (".git/modules/sub/hooks/pre-push.sample", ""),
             ],
         );
-        let m = collect(dir.path(), &list, 1_000_000);
+        let m = collect(dir.path(), &list, 1_000_000, 1_000_000);
         assert_eq!(m.ide_targets, vec!["app/scripts/c.sh", "bin/t", "bin/u"]);
         assert_eq!(m.git_dirs, vec![".git/modules/sub", "bare"]);
         for f in [
@@ -904,6 +910,23 @@ mod tests {
             assert!(m.forced_files.iter().any(|x| x == f), "{f} not forced");
         }
         assert!(!m.forced_files.iter().any(|x| x.ends_with(".sample")));
+    }
+
+    #[test]
+    fn manifests_are_read_up_to_their_own_cap() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let json = format!(
+            "{{\"d\":\"{}\",\"scripts\":{{\"postinstall\":\"node a.js\"}}}}",
+            "x".repeat(500)
+        );
+        let list = entries(dir.path(), &[("package.json", json.as_str()), ("a.js", "")]);
+        assert!(collect(dir.path(), &list, 100, 100)
+            .lifecycle_script_targets
+            .is_empty());
+        assert_eq!(
+            collect(dir.path(), &list, 100, 10_000).lifecycle_script_targets,
+            vec!["a.js"]
+        );
     }
 
     #[test]

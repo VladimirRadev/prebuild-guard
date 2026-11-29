@@ -145,6 +145,28 @@ pub fn git_inner<'a>(rel_path: &'a str, git_dirs: &[String]) -> Option<&'a str> 
     best
 }
 
+/// True for the files that are parsed structurally and therefore read in full (up to
+/// `ScanOptions::max_manifest_bytes`): package.json, Cargo.toml, Cargo.lock, package-lock.json,
+/// npm-shrinkwrap.json, .gitmodules, .gitattributes (and info/attributes), git config files,
+/// .vscode/tasks.json and devcontainer.json.
+pub fn is_manifest(rel_path: &str, m: &Manifests) -> bool {
+    match classify(rel_path, None, false, m) {
+        FileKind::PackageJson
+        | FileKind::CargoToml
+        | FileKind::CargoLock
+        | FileKind::GitModules
+        | FileKind::GitAttributes
+        | FileKind::GitConfig
+        | FileKind::VscodeTasks
+        | FileKind::Devcontainer => true,
+        FileKind::PackageLock => {
+            let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+            matches!(name, "package-lock.json" | "npm-shrinkwrap.json")
+        }
+        _ => false,
+    }
+}
+
 /// Classify a file. `binary` is true when [`decode_text`] returned `None`; `m` holds the real
 /// package build scripts and the extra git directories.
 pub fn classify(rel_path: &str, text: Option<&str>, binary: bool, m: &Manifests) -> FileKind {
@@ -281,6 +303,40 @@ mod tests {
             FileKind::GitHook
         );
         assert_eq!(kind(".git/hooks/pre-commit.sample", ""), FileKind::Text);
+    }
+
+    #[test]
+    fn manifests_are_the_structurally_parsed_files() {
+        let m = Manifests {
+            git_dirs: vec!["vendor/bare".into()],
+            ..Manifests::default()
+        };
+        for p in [
+            "package.json",
+            "a/Cargo.toml",
+            "Cargo.lock",
+            "package-lock.json",
+            "x/npm-shrinkwrap.json",
+            ".gitmodules",
+            "a/.gitattributes",
+            ".git/info/attributes",
+            ".git/config",
+            "vendor/bare/config",
+            ".vscode/tasks.json",
+            ".devcontainer/devcontainer.json",
+            ".devcontainer.json",
+        ] {
+            assert!(is_manifest(p, &m), "{p}");
+        }
+        for p in [
+            "yarn.lock",
+            "README.md",
+            "src/lib.rs",
+            "tasks.json",
+            "config",
+        ] {
+            assert!(!is_manifest(p, &m), "{p}");
+        }
     }
 
     #[test]

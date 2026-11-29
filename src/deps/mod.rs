@@ -152,7 +152,8 @@ pub fn scan_dependencies_with(
         NPM_LOCK
     };
     for (lock_name, ecosystem) in [(CARGO_LOCK, Ecosystem::Cargo), (npm_lock, Ecosystem::Npm)] {
-        let text = match read_lock_file(&root.join(lock_name), lock_name)? {
+        let cap = scan_opts.max_manifest_bytes.max(scan_opts.max_file_bytes);
+        let text = match read_lock_file(&root.join(lock_name), lock_name, cap)? {
             LockText::Absent => continue,
             LockText::Refused(reason) => {
                 findings.push(finding(
@@ -604,6 +605,7 @@ fn dependency_scan_options(user: &ScanOptions) -> ScanOptions {
         exclude: Vec::new(),
         include_node_modules: true,
         max_file_bytes: user.max_file_bytes,
+        max_manifest_bytes: user.max_manifest_bytes,
         respect_ignore_file: false,
         ..ScanOptions::default()
     }
@@ -617,8 +619,8 @@ enum LockText {
 }
 
 /// Reads a lock file without following a symbolic link: an untrusted repository could point it
-/// at a secret, and parse errors would echo the content.
-fn read_lock_file(path: &Path, lock_name: &str) -> anyhow::Result<LockText> {
+/// at a secret, and parse errors would echo the content. A file above `cap` bytes is refused.
+fn read_lock_file(path: &Path, lock_name: &str, cap: u64) -> anyhow::Result<LockText> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(LockText::Absent),
@@ -634,7 +636,21 @@ fn read_lock_file(path: &Path, lock_name: &str) -> anyhow::Result<LockText> {
             "not scanned: {lock_name} is not a regular file"
         )));
     }
-    let bytes = fs::read(path)?;
+    if meta.len() > cap {
+        return Ok(LockText::Refused(format!(
+            "not scanned: {lock_name} is larger than {cap} bytes"
+        )));
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(fs::File::open(path)?, cap + 1),
+        &mut bytes,
+    )?;
+    if bytes.len() as u64 > cap {
+        return Ok(LockText::Refused(format!(
+            "not scanned: {lock_name} is larger than {cap} bytes"
+        )));
+    }
     let text =
         String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("{lock_name} is not valid UTF-8"))?;
     Ok(LockText::Text(text))

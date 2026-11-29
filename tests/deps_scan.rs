@@ -740,3 +740,28 @@ fn unsupported_and_nested_lock_files_give_dep002() {
         .message
         .contains("lock file format not supported; dependencies listed there were not scanned")));
 }
+
+#[test]
+fn a_lock_file_above_the_manifest_cap_gives_dep002_and_is_not_read() {
+    let ws = Workspace::new();
+    ws.write(
+        "Cargo.lock",
+        &format!("# {}\nversion = 4\n", "p".repeat(500)),
+    );
+    // The cap is the larger of max_manifest_bytes and max_file_bytes.
+    let scan_opts = ScanOptions {
+        max_manifest_bytes: 100,
+        max_file_bytes: 50,
+        ..ScanOptions::default()
+    };
+    let res = scan_dependencies_with(&ws.repo, &scan_opts, &opts(&ws), &FakeFetcher::new(), None)
+        .unwrap();
+    let hits = with_rule(&res, "PG-DEP-002");
+    assert_eq!(hits.len(), 1, "{:#?}", res.findings);
+    assert_eq!(hits[0].location.path, "Cargo.lock");
+    assert!(
+        hits[0].message.contains("larger than 100 bytes"),
+        "{}",
+        hits[0].message
+    );
+}

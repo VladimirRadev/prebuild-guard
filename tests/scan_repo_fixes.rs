@@ -587,3 +587,115 @@ fn system_prompt_is_not_a_prompt_injection_phrase() {
     let result = scan(dir.path());
     assert!(with_rule(&result, "PG-AI-001").is_empty());
 }
+
+// ---- manifests are parsed in full, up to their own cap ----
+
+#[test]
+fn a_3_mb_package_json_with_a_postinstall_at_the_end_is_parsed() {
+    let dir = TempDir::new().unwrap();
+    let json = format!(
+        "{{\"name\":\"f\",\"description\":\"{}\",\n\"scripts\":{{\"postinstall\":\"node hook.js\"}}}}\n",
+        "x".repeat(3_000_000)
+    );
+    write(dir.path(), "package.json", json);
+    // Larger than max_file_bytes too, so PG-REPO-004 shows whether it is a lifecycle target.
+    write(
+        dir.path(),
+        "hook.js",
+        format!("// {}\n", "y".repeat(2_100_000)),
+    );
+    let result = scan(dir.path());
+    let f = expect_finding(&result, "PG-NPM-001", Severity::Medium, "package.json");
+    assert_eq!(f.location.line, Some(2));
+    expect_finding(&result, "PG-REPO-004", Severity::Medium, "hook.js");
+    assert_eq!(paths_with(&result, "PG-REPO-004"), vec!["hook.js"]);
+}
+
+#[test]
+fn every_structural_manifest_is_read_past_max_file_bytes() {
+    let dir = TempDir::new().unwrap();
+    let pad = format!("# {}\n", "p".repeat(5000));
+    write(
+        dir.path(),
+        "Cargo.toml",
+        format!("{pad}[package]\nname = \"f\"\nbuild = \"tools/gen.rs\"\n"),
+    );
+    write(dir.path(), "tools/gen.rs", "fn main() {}\n");
+    write(
+        dir.path(),
+        ".gitmodules",
+        format!("{pad}[submodule \"x\"]\n\turl = ext::sh -c fixture\n"),
+    );
+    write(
+        dir.path(),
+        ".gitattributes",
+        format!("{pad}*.dat filter=fx\n"),
+    );
+    // Over the old fixed 1 MB limit for the config that defines the filter.
+    let big_pad = format!("# {}\n", "p".repeat(1_100_000));
+    write(
+        dir.path(),
+        ".git/config",
+        format!("{big_pad}[filter \"fx\"]\n\tsmudge = echo fixture\n"),
+    );
+    let json_pad = "x".repeat(5000);
+    write(
+        dir.path(),
+        ".vscode/tasks.json",
+        format!(
+            "{{\"pad\":\"{json_pad}\",\n\"tasks\":[{{\"label\":\"t\",\"command\":\"echo\",\"runOptions\":{{\"runOn\":\"folderOpen\"}}}}]}}\n"
+        ),
+    );
+    write(
+        dir.path(),
+        ".devcontainer/devcontainer.json",
+        format!("{{\"pad\":\"{json_pad}\",\n\"initializeCommand\":\"echo fixture\"}}\n"),
+    );
+    write(
+        dir.path(),
+        "package-lock.json",
+        format!("{{\"pad\":\"{json_pad}\"}}\n"),
+    );
+    write(dir.path(), "Cargo.lock", format!("{pad}version = 4\n"));
+    let opts = ScanOptions {
+        max_file_bytes: 1000,
+        ..Default::default()
+    };
+    let result = scan_with(dir.path(), &opts);
+    expect_finding(&result, "PG-RUST-001", Severity::Info, "tools/gen.rs");
+    expect_finding(&result, "PG-GIT-003", Severity::High, ".gitmodules");
+    expect_finding(&result, "PG-GIT-002", Severity::High, ".gitattributes");
+    expect_finding(&result, "PG-IDE-001", Severity::High, ".vscode/tasks.json");
+    expect_finding(
+        &result,
+        "PG-IDE-002",
+        Severity::High,
+        ".devcontainer/devcontainer.json",
+    );
+    assert!(
+        paths_with(&result, "PG-REPO-004").is_empty(),
+        "{}",
+        describe(&result)
+    );
+}
+
+#[test]
+fn a_manifest_above_its_cap_is_high_and_other_text_stays_low() {
+    let dir = TempDir::new().unwrap();
+    write(
+        dir.path(),
+        "package.json",
+        format!("{{\"d\":\"{}\"}}\n", "x".repeat(3000)),
+    );
+    write(dir.path(), "notes.txt", "n".repeat(3000));
+    let opts = ScanOptions {
+        max_file_bytes: 1000,
+        max_manifest_bytes: 2000,
+        ..Default::default()
+    };
+    let result = scan_with(dir.path(), &opts);
+    let f = expect_finding(&result, "PG-REPO-004", Severity::High, "package.json");
+    assert!(f.message.contains("2000 bytes"), "{}", f.message);
+    expect_finding(&result, "PG-REPO-004", Severity::Low, "notes.txt");
+    assert_eq!(ScanOptions::default().max_manifest_bytes, 16_000_000);
+}

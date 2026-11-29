@@ -106,7 +106,7 @@ pub fn rules() -> Vec<RuleMeta> {
         (REPO_SYMLINK, High, T_REPO_001, "A symbolic link whose target resolves outside the scanned folder."),
         (REPO_IGNORE_FILE, Medium, T_REPO_002, "The repository ships .prebuildguardignore. It is not applied unless --respect-ignore-file is given (then Info)."),
         (REPO_BUILD_DIR, Low, T_REPO_003, "A cargo build directory (target/ with CACHEDIR.TAG or .rustc_info.json) was skipped in a repository scan. Files inside it that a build script, an install script or Cargo.toml names are still scanned."),
-        (REPO_TRUNCATED, Medium, T_REPO_004, "A text file is larger than the size limit; only its first part was analysed (Low). Medium when a build or install step runs the file."),
+        (REPO_TRUNCATED, High, T_REPO_004, "A text file is larger than the size limit; only its first part was analysed (Low). Medium when a build or install step runs the file. High for a file that is parsed structurally (package.json, Cargo.toml, lock files, git config, .gitmodules, .gitattributes, tasks.json, devcontainer.json) and is larger than the manifest cap (16 MB by default): its scripts or build settings could not be checked."),
         (AI_HIDDEN_UNICODE, High, T_AI_002, "Zero-width, bidirectional-control or tag characters (U+200B-U+200F, U+202A-U+202E, U+2060-U+2064, U+2066-U+2069, U+061C, U+180E, U+E0000-U+E007F, U+FEFF not at file start). A joiner inside an emoji sequence and an emoji flag tag sequence are not reported. High in AI-agent instruction files, Medium elsewhere."),
     ]
     .into_iter()
@@ -496,7 +496,7 @@ fn governing_git_config(root: &Path, rel_path: &str) -> Option<String> {
             root.join(&dir).join(".git").join("config")
         };
         if let Ok(meta) = std::fs::symlink_metadata(&cfg) {
-            if meta.is_file() && meta.len() <= 1_000_000 {
+            if meta.is_file() && meta.len() <= crate::scan::DEFAULT_MAX_MANIFEST_BYTES {
                 return std::fs::read_to_string(&cfg).ok();
             }
         }
@@ -824,7 +824,7 @@ fn included_command_keys(
     };
     let Some(text) = std::fs::metadata(&abs)
         .ok()
-        .filter(|m| m.len() <= 1_000_000)
+        .filter(|m| m.len() <= crate::scan::DEFAULT_MAX_MANIFEST_BYTES)
         .and_then(|_| std::fs::read(&abs).ok())
     else {
         return Vec::new();
@@ -1332,16 +1332,29 @@ pub fn skipped_build_dir_finding(
     )
 }
 
-/// PG-REPO-004: only the first `max` bytes of a text file were analysed. Medium when a build or
-/// install step runs the file (`runs`).
-pub fn truncated_finding(rel: &str, max: u64, runs: bool, ctx: &ScanContext) -> Finding {
-    let (severity, why) = if runs {
-        (
+/// Why a truncated file matters (the severity of PG-REPO-004).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Truncation {
+    /// Any other text file: Low.
+    Plain,
+    /// A build or install step runs the file: Medium.
+    Runs,
+    /// A structurally parsed manifest above the manifest cap: High.
+    Manifest,
+}
+
+/// PG-REPO-004: only the first `max` bytes of a text file were analysed.
+pub fn truncated_finding(rel: &str, max: u64, why: Truncation, ctx: &ScanContext) -> Finding {
+    let (severity, why) = match why {
+        Truncation::Manifest => (
+            Severity::High,
+            " The file is parsed for scripts, build settings or git commands, and those could not be checked; read it by hand before you install, build or run git here.",
+        ),
+        Truncation::Runs => (
             Severity::Medium,
             " A build or install step runs this file, so read the rest of it by hand.",
-        )
-    } else {
-        (Severity::Low, "")
+        ),
+        Truncation::Plain => (Severity::Low, ""),
     };
     finding(
         REPO_TRUNCATED,

@@ -56,6 +56,10 @@ Dependency scans never skip `target/`. Embedded bare git repositories (a folder 
 folder a `.git` file points to (`gitdir: <path>`, inside PATH) are read like `.git/`.
 
 Text checks read at most 2 MB of each file; a longer text file is checked on its first 2 MB and reported as PG-REPO-004.
+Files that are parsed structurally (`package.json`, `Cargo.toml`, `Cargo.lock`, `package-lock.json`, `npm-shrinkwrap.json`,
+`.gitmodules`, `.gitattributes`, git config files, `.vscode/tasks.json`, `devcontainer.json`) are read in full up to 16 MB,
+so padding cannot push a script out of view; a larger one is reported as PG-REPO-004 at High, and a larger lock file is not
+used for `--deps` (PG-DEP-002).
 A file with NUL bytes is still text when the rest is valid UTF-8 (the NULs are removed), so a NUL byte cannot hide a script.
 UTF-16 files are decoded. Snippets in reports are at most 200 characters long. Long base58/base64 runs are shown as
 `<redacted>`, and invisible characters are shown as `<U+XXXX>`. The human report also writes control characters in file
@@ -87,7 +91,7 @@ Run `prebuild-guard rules` for the full built-in list. Rules from the repository
 | PG-REPO-001 | High | A symbolic link that points outside the scanned folder. |
 | PG-REPO-002 | Medium / Info | The repository ships `.prebuildguardignore` (Medium when not applied, Info with `--respect-ignore-file`). |
 | PG-REPO-003 | Low | A cargo build directory was skipped (with its file count). |
-| PG-REPO-004 | Low / Medium | A text file over the size limit was checked only on its first part; Medium when a build or install step runs it. |
+| PG-REPO-004 | Low / Medium / High | A text file over the size limit was checked only on its first part; Medium when a build or install step runs it; High for a manifest (see above) over 16 MB. |
 | PG-SHELL-001 | High | A download piped into a shell (`curl … \| sh`, `sh -c "$(curl …)"`, PowerShell `iwr … \| iex`) in shell scripts, package.json, git hooks, VS Code tasks, dev containers, Makefiles and source files. Never in Markdown or other docs. |
 | PG-SHELL-002 | Medium | The same in `.github/workflows/*.yml` and Dockerfiles, where installing a toolchain this way is common. |
 | PG-OBF-001 | Low | A base64 or hex run of 200+ characters in a source or script file (lock files are ignored). |

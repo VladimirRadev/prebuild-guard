@@ -18,13 +18,22 @@ use std::path::{Path, PathBuf};
 /// Name of the ignore file a repository may ship at its root.
 pub const IGNORE_FILE: &str = ".prebuildguardignore";
 
+/// Default of [`ScanOptions::max_manifest_bytes`]; also the cap for the git config files that
+/// analyzers read on their own (the config that defines a filter, included config files).
+pub const DEFAULT_MAX_MANIFEST_BYTES: u64 = 16_000_000;
+
 pub struct ScanOptions {
     pub extra_rule_files: Vec<PathBuf>,
     /// Globs; plus patterns read from `<root>/.prebuildguardignore` when
     /// `respect_ignore_file` is set.
     pub exclude: Vec<String>,
     pub include_node_modules: bool,
+    /// Text rules read at most this many bytes of a file (the rest is reported as PG-REPO-004).
     pub max_file_bytes: u64,
+    /// Files parsed structurally (package.json, Cargo.toml, lock files, git config files,
+    /// .gitmodules, .gitattributes, .vscode/tasks.json, devcontainer.json) are read in full up
+    /// to this cap, or `max_file_bytes` if that is larger. Above it, PG-REPO-004 is High.
+    pub max_manifest_bytes: u64,
     /// Apply `<root>/.prebuildguardignore` (CLI `--respect-ignore-file`). Default false: the file
     /// lives in the scanned, untrusted repository, so it is only reported (PG-REPO-002).
     pub respect_ignore_file: bool,
@@ -37,6 +46,7 @@ impl Default for ScanOptions {
             exclude: Vec::new(),
             include_node_modules: false,
             max_file_bytes: 2_000_000,
+            max_manifest_bytes: DEFAULT_MAX_MANIFEST_BYTES,
             respect_ignore_file: false,
         }
     }
@@ -91,7 +101,8 @@ pub fn scan_path(root: &Path, origin: Origin, opts: &ScanOptions) -> anyhow::Res
             exclude: &exclude,
         },
     );
-    let manifests = context::collect(root, &walked.entries, opts.max_file_bytes);
+    let manifest_bytes = opts.max_manifest_bytes.max(opts.max_file_bytes);
+    let manifests = context::collect(root, &walked.entries, opts.max_file_bytes, manifest_bytes);
     let mut entries = walked.entries;
     // Files that a build or install step runs are read even inside skipped folders.
     let known: HashSet<String> = entries.iter().map(|e| e.rel.clone()).collect();
@@ -146,7 +157,13 @@ pub fn scan_path(root: &Path, origin: Origin, opts: &ScanOptions) -> anyhow::Res
                 ));
             }
             walk::EntryKind::File => {
-                let Some((bytes, complete)) = read_file(&entry.abs, opts.max_file_bytes) else {
+                let manifest = classify::is_manifest(&entry.rel, &manifests);
+                let limit = if manifest {
+                    manifest_bytes
+                } else {
+                    opts.max_file_bytes
+                };
+                let Some((bytes, complete)) = read_file(&entry.abs, limit) else {
                     continue;
                 };
                 files_scanned += 1;
@@ -155,14 +172,16 @@ pub fn scan_path(root: &Path, origin: Origin, opts: &ScanOptions) -> anyhow::Res
                 let text = decoded.as_deref();
                 let kind = classify::classify(&entry.rel, text, binary, &manifests);
                 if !complete && !binary {
-                    let runs = ctx.lifecycle_script_targets.contains(&entry.rel)
-                        || ctx.build_time_files.contains(&entry.rel);
-                    findings.push(repo::truncated_finding(
-                        &entry.rel,
-                        opts.max_file_bytes,
-                        runs,
-                        &ctx,
-                    ));
+                    let why = if manifest {
+                        repo::Truncation::Manifest
+                    } else if ctx.lifecycle_script_targets.contains(&entry.rel)
+                        || ctx.build_time_files.contains(&entry.rel)
+                    {
+                        repo::Truncation::Runs
+                    } else {
+                        repo::Truncation::Plain
+                    };
+                    findings.push(repo::truncated_finding(&entry.rel, limit, why, &ctx));
                 }
                 let file = ScannedFile {
                     rel_path: &entry.rel,
