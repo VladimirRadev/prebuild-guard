@@ -57,17 +57,56 @@ pub fn location_label(f: &Finding) -> String {
     s
 }
 
+/// Findings that `--min-severity` left out of a report: how many, and the severity they are below.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hidden {
+    pub count: usize,
+    pub below: Severity,
+}
+
+impl Hidden {
+    /// Nothing was left out.
+    pub const NONE: Hidden = Hidden {
+        count: 0,
+        below: Severity::Info,
+    };
+}
+
+/// Keeps only the findings at or above `min` (the `--min-severity` filter, applied once before
+/// any report is rendered) and returns what was removed. The exit code is decided on all
+/// findings, so evaluate `--fail-on` before calling this.
+pub fn retain_min_severity(result: &mut ScanResult, min: Severity) -> Hidden {
+    let before = result.findings.len();
+    result.findings.retain(|f| f.severity >= min);
+    Hidden {
+        count: before - result.findings.len(),
+        below: min,
+    }
+}
+
 /// Grouped by severity, highest first, one line per finding:
-/// `SEVERITY rule_id path:line title`, then a summary line.
-pub fn render_human(result: &ScanResult) -> String {
+/// `SEVERITY rule_id path:line title`, then a summary line that also says how many findings
+/// `hidden` left out.
+pub fn render_human(result: &ScanResult, hidden: Hidden) -> String {
     let mut out = String::new();
+    let below = severity_label(hidden.below).to_lowercase();
     if result.findings.is_empty() {
-        let _ = writeln!(
-            out,
-            "No findings. Scanned {} file(s) in {}.",
-            result.files_scanned,
-            terminal_safe(&result.root)
-        );
+        if hidden.count == 0 {
+            let _ = writeln!(
+                out,
+                "No findings. Scanned {} file(s) in {}.",
+                result.files_scanned,
+                terminal_safe(&result.root)
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "No findings at or above {below} ({} below {below} not shown). Scanned {} file(s) in {}.",
+                hidden.count,
+                result.files_scanned,
+                terminal_safe(&result.root)
+            );
+        }
         return out;
     }
     let mut counts = Vec::new();
@@ -94,11 +133,14 @@ pub fn render_human(result: &ScanResult) -> String {
         out.push('\n');
         counts.push(format!("{} {}", group.len(), label.to_lowercase()));
     }
+    let mut counts = counts.join(", ");
+    if hidden.count > 0 {
+        let _ = write!(counts, "; {} below {below} not shown", hidden.count);
+    }
     let _ = writeln!(
         out,
-        "{} finding(s) ({}) in {} scanned file(s) in {}.",
+        "{} finding(s) ({counts}) in {} scanned file(s) in {}.",
         result.findings.len(),
-        counts.join(", "),
         result.files_scanned,
         terminal_safe(&result.root)
     );
@@ -167,7 +209,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let text = render_human(&result);
+        let text = render_human(&result, Hidden::NONE);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], "HIGH (2)");
         assert_eq!(lines[1], "HIGH PG-A-001 a.json:4 Title");
@@ -213,7 +255,7 @@ mod tests {
             findings: vec![bad],
             ..Default::default()
         };
-        let text = render_human(&result);
+        let text = render_human(&result, Hidden::NONE);
         assert!(!text.contains('\u{1b}') && !text.contains('\r'), "{text:?}");
         assert!(!text.contains('\u{9b}') && !text.contains('\u{7}') && !text.contains('\u{202E}'));
         assert_eq!(text.lines().count(), 4, "{text:?}");
@@ -225,6 +267,57 @@ mod tests {
     }
 
     #[test]
+    fn min_severity_filter_counts_what_it_hides() {
+        let repo = || Origin::Repository;
+        let mut result = ScanResult {
+            root: "r".into(),
+            files_scanned: 4,
+            findings: vec![
+                f("PG-A-001", Severity::Critical, "a", None, repo()),
+                f("PG-B-001", Severity::High, "b", None, repo()),
+                f("PG-C-001", Severity::Medium, "c", None, repo()),
+                f("PG-D-001", Severity::Low, "d", None, repo()),
+                f("PG-E-001", Severity::Info, "e", None, repo()),
+            ],
+            ..Default::default()
+        };
+        let none = retain_min_severity(&mut result.clone(), Severity::Info);
+        assert_eq!(none.count, 0);
+
+        let hidden = retain_min_severity(&mut result, Severity::High);
+        assert_eq!(
+            hidden,
+            Hidden {
+                count: 3,
+                below: Severity::High
+            }
+        );
+        let ids: Vec<&str> = result.findings.iter().map(|f| f.rule_id.as_str()).collect();
+        assert_eq!(ids, ["PG-A-001", "PG-B-001"]);
+        let text = render_human(&result, hidden);
+        assert_eq!(
+            text.lines().last().unwrap(),
+            "2 finding(s) (1 critical, 1 high; 3 below high not shown) in 4 scanned file(s) in r."
+        );
+
+        let mut lower_only = ScanResult {
+            root: "r".into(),
+            files_scanned: 2,
+            findings: vec![
+                f("PG-D-001", Severity::Low, "d", None, repo()),
+                f("PG-E-001", Severity::Info, "e", None, repo()),
+            ],
+            ..Default::default()
+        };
+        let hidden = retain_min_severity(&mut lower_only, Severity::Critical);
+        assert!(lower_only.findings.is_empty());
+        assert_eq!(
+            render_human(&lower_only, hidden),
+            "No findings at or above critical (2 below critical not shown). Scanned 2 file(s) in r.\n"
+        );
+    }
+
+    #[test]
     fn human_report_without_findings() {
         let result = ScanResult {
             root: "r".into(),
@@ -233,7 +326,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            render_human(&result),
+            render_human(&result, Hidden::NONE),
             "No findings. Scanned 2 file(s) in r.\n"
         );
     }

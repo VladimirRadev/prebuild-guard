@@ -49,9 +49,19 @@ fn run_block(step: &[&str]) -> String {
     out
 }
 
+/// The lines of the action input `name` (its `  name:` line and the deeper-indented lines below).
+fn input_block(yaml: &str, name: &str) -> String {
+    let header = format!("  {name}:");
+    let mut lines = yaml.lines().skip_while(|l| *l != header);
+    let mut out: Vec<&str> = lines.next().into_iter().collect();
+    assert!(!out.is_empty(), "input {name} not found");
+    out.extend(lines.take_while(|l| l.starts_with("    ")));
+    out.join("\n")
+}
+
 /// Runs the Scan step with the given inputs; returns the argument lists of each scanner call.
 #[cfg(unix)]
-fn run_scan_step(respect: &str, exclude: &str) -> (Vec<Vec<String>>, String) {
+fn run_scan_step(respect: &str, exclude: &str, min_severity: &str) -> (Vec<Vec<String>>, String) {
     use std::os::unix::fs::PermissionsExt;
     let yaml = repo_file("action.yml");
     let script = run_block(&step(&yaml, "id: scan"));
@@ -78,6 +88,7 @@ fn run_scan_step(respect: &str, exclude: &str) -> (Vec<Vec<String>>, String) {
         .env("PG_PATH", "packages/app")
         .env("PG_DEPS", "false")
         .env("PG_FAIL_ON", "high")
+        .env("PG_MIN_SEVERITY", min_severity)
         .env("PG_RESPECT_IGNORE", respect)
         .env("PG_EXCLUDE", exclude)
         .env("PG_SARIF", tmp.path().join("out.sarif"))
@@ -96,7 +107,7 @@ fn run_scan_step(respect: &str, exclude: &str) -> (Vec<Vec<String>>, String) {
 #[cfg(unix)]
 #[test]
 fn respect_ignore_file_is_passed_only_when_true() {
-    let (calls, out) = run_scan_step("false", "");
+    let (calls, out) = run_scan_step("false", "", "medium");
     assert_eq!(calls.len(), 2, "{calls:?}");
     for c in &calls {
         assert!(!c.iter().any(|a| a == "--respect-ignore-file"), "{c:?}");
@@ -105,12 +116,12 @@ fn respect_ignore_file_is_passed_only_when_true() {
     }
     assert!(out.contains("exit-code=0"), "{out}");
 
-    let (calls, _) = run_scan_step("true", "");
+    let (calls, _) = run_scan_step("true", "", "medium");
     assert!(calls
         .iter()
         .all(|c| c.iter().any(|a| a == "--respect-ignore-file")));
 
-    let (calls, out) = run_scan_step("maybe", "");
+    let (calls, out) = run_scan_step("maybe", "", "medium");
     assert!(calls.is_empty());
     assert!(out.contains("exit-code=2"), "{out}");
 }
@@ -118,7 +129,11 @@ fn respect_ignore_file_is_passed_only_when_true() {
 #[cfg(unix)]
 #[test]
 fn exclude_lines_become_repeated_exclude_flags() {
-    let (calls, _) = run_scan_step("false", "tests/**\n\n  vendor dir/  \nexamples/*.json\n");
+    let (calls, _) = run_scan_step(
+        "false",
+        "tests/**\n\n  vendor dir/  \nexamples/*.json\n",
+        "medium",
+    );
     assert_eq!(calls.len(), 2, "{calls:?}");
     for c in &calls {
         let pairs: Vec<&str> = c
@@ -134,6 +149,52 @@ fn exclude_lines_become_repeated_exclude_flags() {
         let dashdash = c.iter().position(|a| a == "--").unwrap();
         assert!(c.iter().rposition(|a| a == "--exclude").unwrap() < dashdash);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn min_severity_is_passed_to_the_human_and_the_sarif_run() {
+    let (calls, out) = run_scan_step("false", "", "low");
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    let formats: Vec<&str> = calls
+        .iter()
+        .map(|c| {
+            let at = c.iter().position(|a| a == "--format").unwrap();
+            c[at + 1].as_str()
+        })
+        .collect();
+    assert_eq!(formats, ["human", "sarif"]);
+    for c in &calls {
+        let values: Vec<&str> = c
+            .windows(2)
+            .filter(|w| w[0] == "--min-severity")
+            .map(|w| w[1].as_str())
+            .collect();
+        assert_eq!(values, ["low"], "{c:?}");
+        let dashdash = c.iter().position(|a| a == "--").unwrap();
+        assert!(c.iter().position(|a| a == "--min-severity").unwrap() < dashdash);
+    }
+    assert!(out.contains("exit-code=0"), "{out}");
+}
+
+#[test]
+fn min_severity_input_reaches_the_scanner_only_through_env() {
+    let yaml = repo_file("action.yml");
+    let input = input_block(&yaml, "min-severity");
+    assert!(input.contains("default: \"medium\""), "{input}");
+
+    let env_line = "PG_MIN_SEVERITY: ${{ inputs.min-severity }}";
+    let scan = step(&yaml, "id: scan").join("\n");
+    assert!(scan.contains(env_line), "{scan}");
+    assert!(
+        run_block(&step(&yaml, "id: scan")).contains("--min-severity \"$PG_MIN_SEVERITY\""),
+        "{scan}"
+    );
+    assert_eq!(
+        yaml.matches("inputs.min-severity").count(),
+        yaml.matches(env_line).count(),
+        "inputs.min-severity used outside an env: entry"
+    );
 }
 
 #[test]
@@ -186,6 +247,15 @@ fn the_toolchain_and_binary_cannot_come_from_the_scanned_checkout() {
             "PATH lookup of the scanner: {line}"
         );
     }
+}
+
+#[test]
+fn ci_self_scan_reports_only_high_and_critical() {
+    let ci = repo_file(".github/workflows/ci.yml");
+    let at = ci.find("- uses: ./").expect("self-scan step");
+    let step = &ci[at..];
+    assert!(step.contains("\n          min-severity: high\n"), "{step}");
+    assert!(step.contains("\n          fail-on: high\n"), "{step}");
 }
 
 #[test]

@@ -24,13 +24,14 @@ cargo install --path .
 prebuild-guard scan path/to/untrusted-repo
 prebuild-guard scan path/to/repo --format sarif --output results.sarif
 prebuild-guard scan path/to/repo --fail-on medium
+prebuild-guard scan path/to/repo --min-severity high
 prebuild-guard rules
 ```
 
 ```
 prebuild-guard scan <PATH> [--format human|json|sarif] [--output FILE] [--deps] [--deps-only] [--offline]
     [--rules FILE]... [--exclude GLOB]... [--include-node-modules] [--respect-ignore-file]
-    [--fail-on info|low|medium|high|critical]
+    [--fail-on info|low|medium|high|critical] [--min-severity info|low|medium|high|critical]
 ```
 
 | Option | Meaning |
@@ -43,9 +44,10 @@ prebuild-guard scan <PATH> [--format human|json|sarif] [--output FILE] [--deps] 
 | `--include-node-modules` | Also scan `node_modules/` (skipped by default). |
 | `--respect-ignore-file` | Apply the repository's own `.prebuildguardignore`. Without this flag the file is **not** applied, because an untrusted repository could use it to hide files; it is reported as PG-REPO-002 instead. Use the flag only on your own repository. |
 | `--fail-on LEVEL` | Exit code 1 when any finding is at or above LEVEL (default `high`). |
+| `--min-severity LEVEL` | Write only the findings at or above LEVEL to the report, in every format (default `info`: all findings). The human report's summary line says how many were left out, for example `2 finding(s) (2 high; 1 below high not shown)`. The filter does not change the exit code: `--fail-on` counts every finding, so a High finding still exits 1 with `--min-severity critical`. |
 
-Exit codes: `0` = no finding at or above `--fail-on`, `1` = at least one, `2` = error (bad arguments, unreadable path,
-invalid rule pack).
+Exit codes: `0` = no finding at or above `--fail-on`, `1` = at least one (whether or not `--min-severity` shows it),
+`2` = error (bad arguments, unreadable path, invalid rule pack).
 
 What is read: every file under PATH except `node_modules/` (unless asked), `target/` folders that are real cargo build
 output (they hold `CACHEDIR.TAG` or `.rustc_info.json`; a planted `target/` folder is scanned, and a skipped one is reported
@@ -131,6 +133,7 @@ matches on lines whose first non-space characters are `//`, `#`, `*` or `/*`.
     path: .
     deps: true
     fail-on: high
+    min-severity: medium
     exclude: |
       tests/**
       vendor/**
@@ -141,6 +144,7 @@ matches on lines whose first non-space characters are `//`, `#`, `*` or `/*`.
 | `path` | `.` | Directory to scan, relative to the workspace. |
 | `deps` | `true` | Also download, verify and scan the dependency sources. |
 | `fail-on` | `high` | Fail the step when a finding at or above this severity exists. |
+| `min-severity` | `medium` | Show only findings at or above this severity in the log and in the SARIF upload (passed as `--min-severity` to both scanner runs). `fail-on` still counts every finding; set `min-severity` at or below `fail-on` to see every finding that can fail the step. |
 | `respect-ignore-file` | `false` | Apply the scanned repository's own `.prebuildguardignore`. Keep `false` for code you do not trust. |
 | `exclude` | (empty) | Paths to skip, one glob per line; each line becomes one `--exclude`. |
 | `upload-sarif` | `true` | Upload the SARIF report to code scanning (needs `security-events: write`). |

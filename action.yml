@@ -35,6 +35,10 @@ inputs:
     description: Fail when a finding at or above this severity exists (info, low, medium, high, critical).
     required: false
     default: high
+  min-severity:
+    description: Report only findings at or above this severity (info, low, medium, high, critical), both in the log and in the SARIF upload. fail-on still counts every finding, including the ones not reported.
+    required: false
+    default: "medium"
   respect-ignore-file:
     description: Apply the scanned repository's own .prebuildguardignore ("true" or "false"). Leave it "false" for code you do not trust; the file is then reported, not applied.
     required: false
@@ -81,6 +85,7 @@ runs:
         PG_PATH: ${{ inputs.path }}
         PG_DEPS: ${{ inputs.deps }}
         PG_FAIL_ON: ${{ inputs.fail-on }}
+        PG_MIN_SEVERITY: ${{ inputs.min-severity }}
         PG_RESPECT_IGNORE: ${{ inputs.respect-ignore-file }}
         PG_EXCLUDE: ${{ inputs.exclude }}
         RUSTUP_TOOLCHAIN: stable
@@ -89,7 +94,7 @@ runs:
       run: |
         set -uo pipefail
         pg="$RUNNER_TEMP/prebuild-guard/bin/prebuild-guard"
-        args=(--fail-on "$PG_FAIL_ON")
+        args=(--fail-on "$PG_FAIL_ON" --min-severity "$PG_MIN_SEVERITY")
         case "$PG_DEPS" in
           true) args+=(--deps) ;;
           false) ;;
