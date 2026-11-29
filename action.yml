@@ -1,0 +1,108 @@
+# prebuild-guard as a composite GitHub Action.
+#
+# It statically scans a checked-out repository (and, with `deps: true`, the downloaded sources of
+# the dependencies in Cargo.lock / package-lock.json) for key-stealing and malware-planting code.
+# It never builds, installs or runs the scanned code. Run it BEFORE any build or install step.
+#
+# Permissions: the SARIF upload needs `security-events: write` in the calling job (and
+# `actions: read` in a private repository). With `upload-sarif: false` only `contents: read`
+# is needed. Pull requests from forks get a read-only token, so pass `upload-sarif: false` there.
+#
+# Requirements: Rust/cargo on the runner (preinstalled on GitHub-hosted runners).
+
+name: prebuild-guard
+description: Static scan for key-stealing and malware-planting code before you build or install. Never executes the scanned code.
+branding:
+  icon: shield
+  color: red
+
+inputs:
+  path:
+    description: Directory to scan, relative to the workspace.
+    required: false
+    default: "."
+  deps:
+    description: Also download, verify and scan the dependency sources named in Cargo.lock and package-lock.json ("true" or "false").
+    required: false
+    default: "true"
+  fail-on:
+    description: Fail when a finding at or above this severity exists (info, low, medium, high, critical).
+    required: false
+    default: high
+  upload-sarif:
+    description: Upload the SARIF report to GitHub code scanning ("true" or "false"). Needs security-events write permission.
+    required: false
+    default: "true"
+
+outputs:
+  sarif-file:
+    description: Absolute path of the SARIF report.
+    value: ${{ steps.scan.outputs.sarif-file }}
+  exit-code:
+    description: Scanner exit code (0 = nothing at or above fail-on, 1 = at least one such finding, 2 = error).
+    value: ${{ steps.scan.outputs.exit-code }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install prebuild-guard
+      shell: bash
+      env:
+        PG_ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        if ! command -v cargo >/dev/null 2>&1; then
+          echo "::error::cargo was not found on this runner; install Rust before this action."
+          exit 1
+        fi
+        cargo install --locked --path "$PG_ACTION_PATH"
+
+    - name: Scan
+      id: scan
+      shell: bash
+      env:
+        PG_PATH: ${{ inputs.path }}
+        PG_DEPS: ${{ inputs.deps }}
+        PG_FAIL_ON: ${{ inputs.fail-on }}
+        # Outside the scanned tree, so a second run never scans an earlier report.
+        PG_SARIF: ${{ runner.temp }}/prebuild-guard.sarif
+      run: |
+        set -uo pipefail
+        args=(--respect-ignore-file --fail-on "$PG_FAIL_ON")
+        case "$PG_DEPS" in
+          true) args+=(--deps) ;;
+          false) ;;
+          *)
+            echo "::error::input 'deps' must be true or false"
+            echo "exit-code=2" >> "$GITHUB_OUTPUT"
+            exit 0
+            ;;
+        esac
+        rm -f "$PG_SARIF"
+        # Human report for the log. Its exit code is not used; the SARIF run below decides.
+        prebuild-guard scan "${args[@]}" --format human -- "$PG_PATH" || true
+        status=0
+        prebuild-guard scan "${args[@]}" --format sarif --output "$PG_SARIF" -- "$PG_PATH" || status=$?
+        echo "exit-code=$status" >> "$GITHUB_OUTPUT"
+        if [ -s "$PG_SARIF" ]; then
+          echo "sarif-file=$PG_SARIF" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Upload SARIF to code scanning
+      if: ${{ inputs.upload-sarif == 'true' && steps.scan.outputs.sarif-file != '' }}
+      uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+      with:
+        sarif_file: ${{ steps.scan.outputs.sarif-file }}
+        category: prebuild-guard
+
+    - name: Apply fail-on
+      shell: bash
+      env:
+        PG_EXIT: ${{ steps.scan.outputs.exit-code }}
+        PG_FAIL_ON: ${{ inputs.fail-on }}
+      run: |
+        case "$PG_EXIT" in
+          0) echo "prebuild-guard: no finding at or above $PG_FAIL_ON." ;;
+          1) echo "::error::prebuild-guard: at least one finding at or above $PG_FAIL_ON."; exit 1 ;;
+          *) echo "::error::prebuild-guard failed (exit code $PG_EXIT)."; exit 1 ;;
+        esac
