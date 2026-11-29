@@ -666,3 +666,77 @@ fn a_symlinked_lock_file_is_not_followed() {
         .iter()
         .all(|f| !f.message.contains("PGFAKE-SECRET")));
 }
+
+#[test]
+fn npm_shrinkwrap_is_preferred_over_package_lock() {
+    let ws = Workspace::new();
+    let a = npm_archive(&[("package.json", b"{\"name\":\"pgfake-a\"}")]);
+    let b = npm_archive(&[("package.json", b"{\"name\":\"pgfake-b\"}")]);
+    ws.write(
+        "npm-shrinkwrap.json",
+        &npm_lock(&npm_entry("pgfake-a", "1.0.0", &sri_sha512(&a), "")),
+    );
+    ws.write(
+        "package-lock.json",
+        &npm_lock(&npm_entry("pgfake-b", "1.0.0", &sri_sha512(&b), "")),
+    );
+    let fetcher = FakeFetcher::new()
+        .serve(
+            "https://registry.npmjs.org/pgfake-a/-/pgfake-a-1.0.0.tgz",
+            a.clone(),
+        )
+        .serve(
+            "https://registry.npmjs.org/pgfake-b/-/pgfake-b-1.0.0.tgz",
+            b.clone(),
+        );
+    let res = run(&ws, &fetcher, &opts(&ws));
+    assert_eq!(
+        fetcher.calls(),
+        vec!["https://registry.npmjs.org/pgfake-a/-/pgfake-a-1.0.0.tgz"]
+    );
+    let entry = res
+        .lock_entries
+        .iter()
+        .find(|e| e.name == "pgfake-a")
+        .expect("lock entry for pgfake-a");
+    assert_eq!(entry.lock_file, "npm-shrinkwrap.json");
+    assert_eq!(entry.line, Some(6));
+}
+
+#[test]
+fn unsupported_and_nested_lock_files_give_dep002() {
+    let ws = Workspace::new();
+    for rel in [
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "bun.lock",
+        "bun.lockb",
+        "crates/x/Cargo.lock",
+        "packages/app/package-lock.json",
+        "packages/app/npm-shrinkwrap.json",
+    ] {
+        ws.write(rel, "# fixture\n");
+    }
+    ws.write("node_modules/dep/package-lock.json", "# fixture\n");
+    let res = run(&ws, &FakeFetcher::new(), &opts(&ws));
+    let mut paths: Vec<&str> = with_rule(&res, "PG-DEP-002")
+        .iter()
+        .map(|f| f.location.path.as_str())
+        .collect();
+    paths.sort();
+    assert_eq!(
+        paths,
+        vec![
+            "bun.lock",
+            "bun.lockb",
+            "crates/x/Cargo.lock",
+            "packages/app/npm-shrinkwrap.json",
+            "packages/app/package-lock.json",
+            "pnpm-lock.yaml",
+            "yarn.lock",
+        ]
+    );
+    assert!(with_rule(&res, "PG-DEP-002").iter().all(|f| f
+        .message
+        .contains("lock file format not supported; dependencies listed there were not scanned")));
+}

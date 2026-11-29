@@ -1,6 +1,7 @@
 //! Dependency source scanning (`--deps`).
 //!
-//! Reads the repository's `Cargo.lock` and `package-lock.json`, downloads each registry package
+//! Reads the repository's `Cargo.lock` and `package-lock.json` (or `npm-shrinkwrap.json`, which
+//! npm installs from when it exists), downloads each registry package
 //! (crates.io, registry.npmjs.org), verifies it against the lock file checksum, extracts it
 //! safely into a cache and scans the extracted files with the same analyzers as the repository.
 //! Nothing is built, installed or executed.
@@ -14,7 +15,7 @@ pub use fetch::{Fetcher, HttpFetcher};
 
 use crate::model::{Ecosystem, Finding, Location, Origin, Severity};
 use crate::rules::RuleMeta;
-use crate::scan::{ScanOptions, ScanResult};
+use crate::scan::{LockEntry, ScanOptions, ScanResult};
 use extract::{extract_tar_gz, ExtractError, Limits, Strip};
 use integrity::Integrity;
 use lockfile::{parse_cargo_lock, parse_package_lock, LockError, LockedPackage, PackageSource};
@@ -48,7 +49,7 @@ const RULES: &[(&str, Severity, &str, &str)] = &[
         "PG-DEP-001",
         Severity::Medium,
         "Dependency from a non-registry source, not fetched",
-        "A Cargo.lock or package-lock.json entry comes from git, a local file, plain HTTP or a \
+        "A Cargo.lock, package-lock.json or npm-shrinkwrap.json entry comes from git, a local file, plain HTTP or a \
          host other than crates.io / registry.npmjs.org. Its code is not downloaded or scanned; \
          review that source by hand before building.",
     ),
@@ -58,7 +59,8 @@ const RULES: &[(&str, Severity, &str, &str)] = &[
         "Dependency not scanned",
         "A registry dependency could not be checked: the download failed, the lock file has no \
          usable checksum (or only sha1), the name or version is invalid, the lock file format is \
-         unsupported, or the package is beyond the max_packages cap. The message gives the reason.",
+         unsupported (yarn.lock, pnpm-lock.yaml, bun.lock, or a lock file below the root), or the \
+         package is beyond the max_packages cap. The message gives the reason.",
     ),
     (
         "PG-DEP-003",
@@ -139,14 +141,17 @@ pub fn scan_dependencies_with(
     fetcher: &dyn Fetcher,
     cargo_registry_src: Option<&Path>,
 ) -> anyhow::Result<ScanResult> {
-    let mut findings = Vec::new();
+    let mut findings = unsupported_lock_files(root, scan_opts)?;
     let mut jobs: Vec<Job> = Vec::new();
     let mut seen = HashSet::new();
 
-    for (lock_name, ecosystem) in [
-        ("Cargo.lock", Ecosystem::Cargo),
-        ("package-lock.json", Ecosystem::Npm),
-    ] {
+    // npm installs from npm-shrinkwrap.json when it exists and ignores package-lock.json.
+    let npm_lock = if fs::symlink_metadata(root.join(NPM_SHRINKWRAP)).is_ok() {
+        NPM_SHRINKWRAP
+    } else {
+        NPM_LOCK
+    };
+    for (lock_name, ecosystem) in [(CARGO_LOCK, Ecosystem::Cargo), (npm_lock, Ecosystem::Npm)] {
         let text = match read_lock_file(&root.join(lock_name), lock_name)? {
             LockText::Absent => continue,
             LockText::Refused(reason) => {
@@ -212,6 +217,16 @@ pub fn scan_dependencies_with(
         cargo_registry_src,
         scan_opts: dependency_scan_options(scan_opts),
     };
+    let lock_entries: Vec<LockEntry> = jobs
+        .iter()
+        .map(|j| LockEntry {
+            ecosystem: j.ecosystem,
+            name: j.name.clone(),
+            version: j.version.clone(),
+            lock_file: j.lock_name.to_string(),
+            line: j.line,
+        })
+        .collect();
     let outcomes = run_jobs(&jobs, &ctx, deps_opts.concurrency);
 
     let mut files_scanned = 0;
@@ -245,7 +260,57 @@ pub fn scan_dependencies_with(
         root: root.display().to_string(),
         files_scanned,
         findings,
+        lock_entries,
     })
+}
+
+const CARGO_LOCK: &str = "Cargo.lock";
+const NPM_LOCK: &str = "package-lock.json";
+const NPM_SHRINKWRAP: &str = "npm-shrinkwrap.json";
+
+/// Lock files this scanner does not read: yarn, pnpm and bun lock files anywhere, and Cargo /
+/// npm lock files below the root (their packages are not fetched).
+const UNSUPPORTED_LOCKS: [&str; 4] = ["yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb"];
+
+/// PG-DEP-002 for every lock file that is not read: the formats in [`UNSUPPORTED_LOCKS`]
+/// anywhere, and Cargo.lock / package-lock.json / npm-shrinkwrap.json below the root. The walk
+/// uses the repository scan's rules (excludes, node_modules and build folders skipped).
+fn unsupported_lock_files(root: &Path, scan_opts: &ScanOptions) -> anyhow::Result<Vec<Finding>> {
+    let exclude = crate::scan::exclude_globset(root, scan_opts)?;
+    let walked = crate::scan::walk::walk(
+        root,
+        &crate::scan::walk::WalkOptions {
+            include_node_modules: scan_opts.include_node_modules,
+            skip_build_dirs: true,
+            exclude: &exclude,
+        },
+    );
+    let mut out = Vec::new();
+    for e in walked.entries {
+        if e.kind != crate::scan::walk::EntryKind::File {
+            continue;
+        }
+        let (dir, name) = crate::scan::context::split(&e.rel);
+        let nested = !dir.is_empty() && [CARGO_LOCK, NPM_LOCK, NPM_SHRINKWRAP].contains(&name);
+        if !nested && !UNSUPPORTED_LOCKS.contains(&name) {
+            continue;
+        }
+        let why = if nested {
+            "only Cargo.lock, package-lock.json and npm-shrinkwrap.json at the scan root are read"
+        } else {
+            "only Cargo.lock, package-lock.json and npm-shrinkwrap.json are read"
+        };
+        out.push(finding(
+            "PG-DEP-002",
+            format!(
+                "not scanned: lock file format not supported; dependencies listed there were not scanned ({why})"
+            ),
+            &e.rel,
+            None,
+            Origin::Repository,
+        ));
+    }
+    Ok(out)
 }
 
 /// One registry package to fetch (or find in the cache), verify, extract and scan.

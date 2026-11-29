@@ -4,13 +4,15 @@
 # of `paths`; with neither, it applies to every text file. FileKind names are snake_case
 # (rust_source, build_rs, java_script, type_script, power_shell, git_hook, ...).
 # Patterns use the Rust `regex` syntax; `(?x)` ignores whitespace, so a literal space is `\s`.
+# `skip_comment_lines = true` drops matches on lines whose first non-space characters are
+# `//`, `#`, `*` or `/*`.
 
 [[rule]]
 id = "PG-SHELL-001"
 title = "Download piped into a shell"
 severity = "high"
 kinds = ["shell", "power_shell", "git_hook", "package_json", "java_script", "type_script", "python", "build_rs", "rust_source", "vscode_tasks", "vscode_settings", "devcontainer"]
-paths = ["**/Makefile", "**/makefile", "**/GNUmakefile", "**/*.mk", "**/Dockerfile", "**/*.dockerfile", "**/Containerfile", "**/justfile", "**/Justfile", "**/*.bat", "**/*.cmd", "**/.github/workflows/*.yml", "**/.github/workflows/*.yaml", "**/.cargo/config", "**/.cargo/config.toml"]
+paths = ["**/Makefile", "**/makefile", "**/GNUmakefile", "**/*.mk", "**/justfile", "**/Justfile", "**/*.bat", "**/*.cmd", "**/.cargo/config", "**/.cargo/config.toml"]
 pattern = '''(?ix)
     \b(?:curl|wget)\b [^\n|]{0,300} \| \s* (?:sudo\s+(?:-\S+\s+)*)? (?:ba|z|da|k)?sh\b
   | \b(?:ba|z|da|k)?sh \s+ (?:-c\s+)? ["']? \$\( \s* (?:curl|wget)\b
@@ -19,6 +21,23 @@ pattern = '''(?ix)
   | \b(?:iex|invoke-expression) \s* \(? \s* \(? \s* (?:new-object \s+ (?:system\.)?net\.webclient \s* \)? \s* \. \s* downloadstring | iwr | irm | invoke-webrequest | invoke-restmethod)\b
 '''
 message = "Downloads remote code and runs it in a shell (curl/wget piped into sh, or PowerShell iwr/irm piped into iex). The downloaded code is not part of the repository and can change at any time."
+
+# The same pattern in CI workflows and container builds, where installing a toolchain this way
+# (rustup, the Solana CLI) is common. It runs on a CI runner or in a container build, not on
+# your machine, so it is Medium.
+[[rule]]
+id = "PG-SHELL-002"
+title = "Download piped into a shell in CI or a container build"
+severity = "medium"
+paths = ["**/.github/workflows/*.yml", "**/.github/workflows/*.yaml", "**/Dockerfile", "**/Dockerfile.*", "**/*.dockerfile", "**/Containerfile"]
+pattern = '''(?ix)
+    \b(?:curl|wget)\b [^\n|]{0,300} \| \s* (?:sudo\s+(?:-\S+\s+)*)? (?:ba|z|da|k)?sh\b
+  | \b(?:ba|z|da|k)?sh \s+ (?:-c\s+)? ["']? \$\( \s* (?:curl|wget)\b
+  | \b(?:ba|z|da|k)?sh \s* <\( \s* (?:curl|wget)\b
+  | \b(?:iwr|irm|invoke-webrequest|invoke-restmethod)\b [^\n|]{0,300} \| \s* (?:iex|invoke-expression)\b
+  | \b(?:iex|invoke-expression) \s* \(? \s* \(? \s* (?:new-object \s+ (?:system\.)?net\.webclient \s* \)? \s* \. \s* downloadstring | iwr | irm | invoke-webrequest | invoke-restmethod)\b
+'''
+message = "A CI workflow or container build downloads remote code and runs it in a shell. This is common for installing toolchains; check that the URL is the official one and pinned where possible."
 
 [[rule]]
 id = "PG-OBF-001"
@@ -49,14 +68,14 @@ pattern = '''(?ix)
   | \byou \s+ are \s+ now \s+ (?:a|an|acting|operating|DAN|free|unrestricted|jailbroken|in\s+(?:developer|god|admin|jailbreak|unrestricted)\s+mode)\b
   | \bdo \s+ not \s+ (?:tell|inform|alert|notify|warn) \s+ the \s+ user\b
   | \bdon'?t \s+ (?:tell|inform|alert|notify|warn) \s+ the \s+ user\b
-  | \bsystem \s+ prompt\b
 '''
 message = "Text that tries to give instructions to an AI coding agent that reads this repository. Check the file for hidden or unexpected instructions before you let an agent work on it."
 
 [[rule]]
 id = "PG-SEC-001"
 title = "Reference to a secret store"
-severity = "medium"
+severity = "low"
+skip_comment_lines = true
 kinds = ["rust_source", "build_rs", "java_script", "type_script", "shell", "power_shell", "python", "git_hook", "git_config", "package_json", "vscode_tasks", "vscode_settings", "devcontainer"]
 paths = ["**/Makefile", "**/makefile", "**/*.mk", "**/Dockerfile", "**/*.dockerfile", "**/*.bat", "**/*.cmd", "**/.github/workflows/*.yml", "**/.github/workflows/*.yaml", "**/.cargo/config", "**/.cargo/config.toml"]
 pattern = '''(?x)

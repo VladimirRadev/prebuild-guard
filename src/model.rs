@@ -88,6 +88,10 @@ pub struct ScanContext {
     pub proc_macro_dirs: Vec<String>,
     /// Relative paths of files referenced by npm lifecycle scripts (preinstall/install/postinstall/prepare).
     pub lifecycle_script_targets: Vec<String>,
+    /// Relative paths (forward slashes) of files that run at build time: package build scripts,
+    /// the modules and `include!` files they load (transitively), and every `.rs` file of a
+    /// proc-macro crate outside its `tests/`, `benches/` and `examples/` dirs.
+    pub build_time_files: Vec<String>,
 }
 
 pub trait Analyzer: Send + Sync {

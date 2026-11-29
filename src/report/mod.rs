@@ -2,11 +2,31 @@
 
 mod sarif;
 
-use crate::model::{Finding, Origin, Severity};
+use crate::model::{Finding, Severity};
+use crate::rules::text::{code_point, is_c0_c1, is_hidden_char};
 use crate::scan::ScanResult;
 use std::fmt::Write as _;
 
-pub use sarif::render_sarif;
+pub use sarif::{render_sarif, render_sarif_from};
+
+/// Text that is safe to print on a terminal: C0 and C1 control characters (ESC, CR, LF, the
+/// 8-bit CSI U+009B, ...), the Unicode line and paragraph separators and every hidden character
+/// of PG-AI-002 are written as `<U+XXXX>`. File names, archive entry names and dependency names
+/// come from the scanned code; printed raw, an escape sequence could clear the screen and fake a
+/// clean report. JSON and SARIF keep the real text (serde escapes it there).
+pub fn terminal_safe(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if is_c0_c1(c) || is_hidden_char(c) || matches!(c, '\u{2028}' | '\u{2029}') {
+            out.push('<');
+            out.push_str(&code_point(c));
+            out.push('>');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
 
 const SEVERITIES_DESC: [Severity; 5] = [
     Severity::Critical,
@@ -27,13 +47,10 @@ pub fn severity_label(s: Severity) -> &'static str {
     }
 }
 
-/// `path:line`, prefixed with `name@version/` for dependency findings.
+/// `path:line`, terminal-safe. Dependency findings already carry
+/// `deps/<ecosystem>/<name>@<version>/` in their path.
 pub fn location_label(f: &Finding) -> String {
-    let mut s = match &f.origin {
-        Origin::Repository => String::new(),
-        Origin::Dependency { name, version, .. } => format!("{name}@{version}/"),
-    };
-    s.push_str(&f.location.path);
+    let mut s = terminal_safe(&f.location.path);
     if let Some(line) = f.location.line {
         let _ = write!(s, ":{line}");
     }
@@ -48,7 +65,8 @@ pub fn render_human(result: &ScanResult) -> String {
         let _ = writeln!(
             out,
             "No findings. Scanned {} file(s) in {}.",
-            result.files_scanned, result.root
+            result.files_scanned,
+            terminal_safe(&result.root)
         );
         return out;
     }
@@ -68,9 +86,9 @@ pub fn render_human(result: &ScanResult) -> String {
             let _ = writeln!(
                 out,
                 "{label} {} {} {}",
-                f.rule_id,
+                terminal_safe(&f.rule_id),
                 location_label(f),
-                f.title
+                terminal_safe(&f.title)
             );
         }
         out.push('\n');
@@ -82,7 +100,7 @@ pub fn render_human(result: &ScanResult) -> String {
         result.findings.len(),
         counts.join(", "),
         result.files_scanned,
-        result.root
+        terminal_safe(&result.root)
     );
     out
 }
@@ -97,7 +115,7 @@ pub fn render_json(result: &ScanResult) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Ecosystem, Location};
+    use crate::model::{Ecosystem, Location, Origin};
 
     fn f(rule: &str, sev: Severity, path: &str, line: Option<u32>, origin: Origin) -> Finding {
         Finding {
@@ -147,12 +165,13 @@ mod tests {
                     },
                 ),
             ],
+            ..Default::default()
         };
         let text = render_human(&result);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], "HIGH (2)");
         assert_eq!(lines[1], "HIGH PG-A-001 a.json:4 Title");
-        assert_eq!(lines[2], "HIGH PG-C-001 dep@1.2.3/src/x.rs:1 Title");
+        assert_eq!(lines[2], "HIGH PG-C-001 src/x.rs:1 Title");
         assert_eq!(lines[4], "INFO (1)");
         assert_eq!(lines[5], "INFO PG-B-001 build.rs Title");
         assert!(lines
@@ -162,11 +181,56 @@ mod tests {
     }
 
     #[test]
+    fn dependency_paths_are_printed_once() {
+        let dep = Origin::Dependency {
+            ecosystem: Ecosystem::Npm,
+            name: "pgfake".into(),
+            version: "1.0.0".into(),
+        };
+        let finding = f(
+            "PG-A-001",
+            Severity::High,
+            "deps/npm/pgfake@1.0.0/index.js",
+            Some(3),
+            dep,
+        );
+        assert_eq!(location_label(&finding), "deps/npm/pgfake@1.0.0/index.js:3");
+    }
+
+    #[test]
+    fn terminal_escapes_in_untrusted_text_are_neutralised() {
+        let mut bad = f(
+            "PG-A-001",
+            Severity::Info,
+            "x\u{1b}[2J\u{1b}[H\nNo findings. Scanned 41 file(s) in .\u{1b}[8m/build.rs",
+            None,
+            Origin::Repository,
+        );
+        bad.title = "T\r\u{9b}31m\u{202E}".into();
+        let result = ScanResult {
+            root: "r\u{1b}]0;x\u{7}".into(),
+            files_scanned: 1,
+            findings: vec![bad],
+            ..Default::default()
+        };
+        let text = render_human(&result);
+        assert!(!text.contains('\u{1b}') && !text.contains('\r'), "{text:?}");
+        assert!(!text.contains('\u{9b}') && !text.contains('\u{7}') && !text.contains('\u{202E}'));
+        assert_eq!(text.lines().count(), 4, "{text:?}");
+        assert!(
+            text.contains("x<U+001B>[2J<U+001B>[H<U+000A>No findings."),
+            "{text}"
+        );
+        assert_eq!(terminal_safe("a\u{85}b\u{E0041}"), "a<U+0085>b<U+E0041>");
+    }
+
+    #[test]
     fn human_report_without_findings() {
         let result = ScanResult {
             root: "r".into(),
             files_scanned: 2,
             findings: vec![],
+            ..Default::default()
         };
         assert_eq!(
             render_human(&result),

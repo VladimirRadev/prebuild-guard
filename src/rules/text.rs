@@ -75,8 +75,10 @@ pub fn mask_secrets(s: &str) -> String {
     secret_run().replace_all(s, "<redacted>").into_owned()
 }
 
-/// True for the zero-width and bidirectional-control characters reported by PG-AI-002:
-/// U+200B–U+200F, U+202A–U+202E, U+2060–U+2064, U+2066–U+2069 and U+FEFF.
+/// True for the invisible characters reported by PG-AI-002: zero-width and
+/// bidirectional-control characters (U+200B–U+200F, U+202A–U+202E, U+2060–U+2064,
+/// U+2066–U+2069, U+061C ARABIC LETTER MARK, U+180E MONGOLIAN VOWEL SEPARATOR, U+FEFF) and the
+/// tag characters U+E0000–U+E007F, which can spell out text that no editor shows.
 pub fn is_hidden_char(c: char) -> bool {
     matches!(
         c,
@@ -84,8 +86,16 @@ pub fn is_hidden_char(c: char) -> bool {
             | '\u{202A}'..='\u{202E}'
             | '\u{2060}'..='\u{2064}'
             | '\u{2066}'..='\u{2069}'
+            | '\u{061C}'
+            | '\u{180E}'
             | '\u{FEFF}'
+            | '\u{E0000}'..='\u{E007F}'
     )
+}
+
+/// True for C0 and C1 control characters (U+0000–U+001F, U+007F–U+009F).
+pub fn is_c0_c1(c: char) -> bool {
+    matches!(c, '\u{0}'..='\u{1F}' | '\u{7F}'..='\u{9F}')
 }
 
 /// `U+200B` style name of a character.
@@ -93,14 +103,14 @@ pub fn code_point(c: char) -> String {
     format!("U+{:04X}", u32::from(c))
 }
 
-/// Write hidden characters, control characters and the Unicode line/paragraph separators as
-/// `<U+XXXX>` (a tab becomes a space).
+/// Write every [`is_hidden_char`] character, C0/C1 control characters and the Unicode
+/// line/paragraph separators as `<U+XXXX>` (a tab becomes a space).
 pub fn escape_hidden(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         if c == '\t' {
             out.push(' ');
-        } else if is_hidden_char(c) || c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+        } else if is_hidden_char(c) || is_c0_c1(c) || matches!(c, '\u{2028}' | '\u{2029}') {
             out.push('<');
             out.push_str(&code_point(c));
             out.push('>');
@@ -204,9 +214,46 @@ mod tests {
         for c in ['\u{2066}', '\u{2069}', '\u{FEFF}'] {
             assert!(is_hidden_char(c));
         }
-        for c in ['\u{2065}', '\u{2029}', '\u{2010}', 'a'] {
+        for c in [
+            '\u{061C}',
+            '\u{180E}',
+            '\u{E0000}',
+            '\u{E0041}',
+            '\u{E007F}',
+        ] {
+            assert!(is_hidden_char(c));
+        }
+        for c in [
+            '\u{2065}',
+            '\u{2029}',
+            '\u{2010}',
+            'a',
+            '\u{E0080}',
+            '\u{FE0F}',
+        ] {
             assert!(!is_hidden_char(c));
         }
         assert_eq!(code_point('\u{200B}'), "U+200B");
+        assert_eq!(code_point('\u{E0041}'), "U+E0041");
+    }
+
+    #[test]
+    fn escape_hidden_escapes_every_hidden_character() {
+        for cp in (0x200Bu32..=0x200F)
+            .chain(0x202A..=0x202E)
+            .chain(0x2060..=0x2064)
+            .chain(0x2066..=0x2069)
+            .chain([0x061C, 0x180E, 0xFEFF])
+            .chain(0xE0000..=0xE007F)
+        {
+            let c = char::from_u32(cp).unwrap();
+            assert!(is_hidden_char(c));
+            let out = escape_hidden(&format!("a{c}b"));
+            assert_eq!(out, format!("a<{}>b", code_point(c)));
+        }
+        assert_eq!(
+            escape_hidden("a\u{1b}[2J\u{85}\u{9F}"),
+            "a<U+001B>[2J<U+0085><U+009F>"
+        );
     }
 }

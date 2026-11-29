@@ -91,7 +91,7 @@ fn main() -> ExitCode {
     match run(cli) {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("error: {err:#}");
+            eprintln!("error: {}", report::terminal_safe(&format!("{err:#}")));
             ExitCode::from(2)
         }
     }
@@ -132,6 +132,7 @@ fn scan_cmd(args: ScanArgs) -> anyhow::Result<ExitCode> {
             root: args.path.display().to_string(),
             files_scanned: 0,
             findings: Vec::new(),
+            lock_entries: Vec::new(),
         }
     } else {
         scan::scan_path(&args.path, Origin::Repository, &opts)?
@@ -144,6 +145,7 @@ fn scan_cmd(args: ScanArgs) -> anyhow::Result<ExitCode> {
         let dep = deps::scan_dependencies(&args.path, &opts, &deps_opts)?;
         result.files_scanned += dep.files_scanned;
         result.findings.extend(dep.findings);
+        result.lock_entries.extend(dep.lock_entries);
         scan::sort_findings(&mut result.findings);
     }
     let text = match args.format {

@@ -35,11 +35,19 @@ fn clean_repo_exits_0() {
 fn high_finding_exits_1() {
     bin()
         .arg("scan")
-        .arg(fixture("repo_npm_lifecycle"))
+        .arg(fixture("repo_npm_download"))
         .assert()
         .code(1)
         .stdout(predicate::str::contains(
-            "HIGH PG-NPM-001 package.json:6 npm lifecycle script",
+            "HIGH PG-NPM-002 package.json:6 npm lifecycle script",
+        ));
+    bin()
+        .arg("scan")
+        .arg(fixture("repo_npm_lifecycle"))
+        .assert()
+        .code(0)
+        .stdout(predicate::str::contains(
+            "MEDIUM PG-NPM-001 package.json:6 npm lifecycle script",
         ));
 }
 
@@ -127,7 +135,7 @@ fn sarif_output_has_the_2_1_0_shape() {
         "scan",
         "--format",
         "sarif",
-        fixture("repo_npm_lifecycle").to_str().unwrap(),
+        fixture("repo_npm_download").to_str().unwrap(),
     ]);
     assert_eq!(v["version"], "2.1.0");
     assert!(v["$schema"].as_str().unwrap().contains("sarif"));
@@ -144,15 +152,53 @@ fn sarif_output_has_the_2_1_0_shape() {
     assert!(!results.is_empty());
     let r = results
         .iter()
-        .find(|r| r["ruleId"] == "PG-NPM-001")
-        .expect("PG-NPM-001 result");
+        .find(|r| r["ruleId"] == "PG-NPM-002")
+        .expect("PG-NPM-002 result");
     assert_eq!(r["level"], "error");
     let idx = r["ruleIndex"].as_u64().unwrap() as usize;
-    assert_eq!(rules[idx]["id"], "PG-NPM-001");
+    assert_eq!(rules[idx]["id"], "PG-NPM-002");
     assert!(r["message"]["text"].is_string());
     let loc = &r["locations"][0]["physicalLocation"];
-    assert_eq!(loc["artifactLocation"]["uri"], "package.json");
+    // cargo runs integration tests in the package root, so the uri starts with the fixture path.
+    assert_eq!(
+        loc["artifactLocation"]["uri"],
+        "tests/fixtures/repo_npm_download/package.json"
+    );
+    assert_eq!(loc["artifactLocation"]["uriBaseId"], "%SRCROOT%");
     assert_eq!(loc["region"]["startLine"], 6);
+}
+
+#[test]
+fn sarif_uris_include_a_relative_scan_path() {
+    let out = bin()
+        .current_dir(fixture(""))
+        .args(["scan", "--format", "sarif", "repo_npm_download"])
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let uri =
+        &v["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"];
+    assert_eq!(uri, "repo_npm_download/package.json");
+}
+
+#[cfg(unix)]
+#[test]
+fn escape_sequences_in_file_names_are_not_printed_raw() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let evil = dir
+        .path()
+        .join("x\u{1b}[2J\u{1b}[H\nNo findings. Scanned 41 file(s) in .\u{1b}[8m");
+    std::fs::create_dir(&evil).unwrap();
+    std::fs::write(evil.join("Cargo.toml"), "[package]\nname = \"f\"\n").unwrap();
+    std::fs::write(evil.join("build.rs"), "fn main() {}\n").unwrap();
+    let out = bin().arg("scan").arg(dir.path()).output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(!text.contains('\u{1b}'), "{text:?}");
+    assert!(text.contains("<U+001B>[2J"), "{text}");
+    assert!(
+        !text.lines().any(|l| l.starts_with("No findings")),
+        "{text}"
+    );
 }
 
 #[test]

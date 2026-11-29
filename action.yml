@@ -9,6 +9,12 @@
 # is needed. Pull requests from forks get a read-only token, so pass `upload-sarif: false` there.
 #
 # Requirements: Rust/cargo on the runner (preinstalled on GitHub-hosted runners).
+#
+# The action never runs code from the scanned repository. The checkout is untrusted, so the
+# scanner is built in the action's own folder with RUSTUP_TOOLCHAIN=stable (rustup would
+# otherwise honour a rust-toolchain.toml in the checkout, whose `path` toolchain can be the
+# repository's own `cargo`), installed under $RUNNER_TEMP, and called by that absolute path
+# (never looked up on PATH). Inputs reach the scripts only through environment variables.
 
 name: prebuild-guard
 description: Static scan for key-stealing and malware-planting code before you build or install. Never executes the scanned code.
@@ -29,6 +35,14 @@ inputs:
     description: Fail when a finding at or above this severity exists (info, low, medium, high, critical).
     required: false
     default: high
+  respect-ignore-file:
+    description: Apply the scanned repository's own .prebuildguardignore ("true" or "false"). Leave it "false" for code you do not trust; the file is then reported, not applied.
+    required: false
+    default: "false"
+  exclude:
+    description: Paths to skip, one glob per line (gitignore style, for example `tests/**`). Each line becomes one --exclude.
+    required: false
+    default: ""
   upload-sarif:
     description: Upload the SARIF report to GitHub code scanning ("true" or "false"). Needs security-events write permission.
     required: false
@@ -47,15 +61,18 @@ runs:
   steps:
     - name: Install prebuild-guard
       shell: bash
+      # Not the workspace: the checked-out repository is untrusted (see the header).
+      working-directory: ${{ github.action_path }}
       env:
         PG_ACTION_PATH: ${{ github.action_path }}
+        RUSTUP_TOOLCHAIN: stable
       run: |
         set -euo pipefail
         if ! command -v cargo >/dev/null 2>&1; then
           echo "::error::cargo was not found on this runner; install Rust before this action."
           exit 1
         fi
-        cargo install --locked --path "$PG_ACTION_PATH"
+        cargo install --locked --path "$PG_ACTION_PATH" --root "$RUNNER_TEMP/prebuild-guard"
 
     - name: Scan
       id: scan
@@ -64,11 +81,15 @@ runs:
         PG_PATH: ${{ inputs.path }}
         PG_DEPS: ${{ inputs.deps }}
         PG_FAIL_ON: ${{ inputs.fail-on }}
+        PG_RESPECT_IGNORE: ${{ inputs.respect-ignore-file }}
+        PG_EXCLUDE: ${{ inputs.exclude }}
+        RUSTUP_TOOLCHAIN: stable
         # Outside the scanned tree, so a second run never scans an earlier report.
         PG_SARIF: ${{ runner.temp }}/prebuild-guard.sarif
       run: |
         set -uo pipefail
-        args=(--respect-ignore-file --fail-on "$PG_FAIL_ON")
+        pg="$RUNNER_TEMP/prebuild-guard/bin/prebuild-guard"
+        args=(--fail-on "$PG_FAIL_ON")
         case "$PG_DEPS" in
           true) args+=(--deps) ;;
           false) ;;
@@ -78,11 +99,27 @@ runs:
             exit 0
             ;;
         esac
+        case "$PG_RESPECT_IGNORE" in
+          true) args+=(--respect-ignore-file) ;;
+          false) ;;
+          *)
+            echo "::error::input 'respect-ignore-file' must be true or false"
+            echo "exit-code=2" >> "$GITHUB_OUTPUT"
+            exit 0
+            ;;
+        esac
+        while IFS= read -r glob || [ -n "$glob" ]; do
+          glob="${glob#"${glob%%[![:space:]]*}"}"
+          glob="${glob%"${glob##*[![:space:]]}"}"
+          if [ -n "$glob" ]; then
+            args+=(--exclude "$glob")
+          fi
+        done <<< "$PG_EXCLUDE"
         rm -f "$PG_SARIF"
         # Human report for the log. Its exit code is not used; the SARIF run below decides.
-        prebuild-guard scan "${args[@]}" --format human -- "$PG_PATH" || true
+        "$pg" scan "${args[@]}" --format human -- "$PG_PATH" || true
         status=0
-        prebuild-guard scan "${args[@]}" --format sarif --output "$PG_SARIF" -- "$PG_PATH" || status=$?
+        "$pg" scan "${args[@]}" --format sarif --output "$PG_SARIF" -- "$PG_PATH" || status=$?
         echo "exit-code=$status" >> "$GITHUB_OUTPUT"
         if [ -s "$PG_SARIF" ]; then
           echo "sarif-file=$PG_SARIF" >> "$GITHUB_OUTPUT"

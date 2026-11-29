@@ -260,3 +260,77 @@ fn destination_must_exist() {
     );
     assert!(matches!(res, Err(ExtractError::Io(_))), "{res:?}");
 }
+
+#[test]
+fn windows_drive_and_stream_components_are_rejected_on_every_platform() {
+    let (tmp, res) = run(
+        &[
+            RawEntry::file("package/C:build.rs", b"x"),
+            RawEntry::file("package/C:/x", b"x"),
+            RawEntry::file("package/sub/C:x", b"x"),
+            RawEntry::file("package/C:../x", b"x"),
+            RawEntry::file("package/file.txt:stream", b"x"),
+            RawEntry::file("package/ok.txt", b"ok"),
+        ],
+        npm(),
+        Limits::default(),
+    );
+    let report = res.unwrap();
+    assert_eq!(report.rejected.len(), 5, "{:?}", report.rejected);
+    assert!(
+        report.rejected.iter().all(|r| r.reason.contains(':')),
+        "{:?}",
+        report.rejected
+    );
+    let written: Vec<_> = std::fs::read_dir(out(&tmp))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(written, vec!["ok.txt"]);
+
+    let (tmp, res) = run(
+        &[RawEntry::file("pgfake-a-1.0.0/C:/x", b"x")],
+        krate(),
+        Limits::default(),
+    );
+    assert_eq!(res.unwrap().rejected.len(), 1);
+    assert_eq!(std::fs::read_dir(out(&tmp)).unwrap().count(), 0);
+}
+
+#[test]
+fn windows_reserved_names_and_trailing_dots_or_spaces_are_rejected() {
+    let (tmp, res) = run(
+        &[
+            RawEntry::file("package/NUL", b"x"),
+            RawEntry::file("package/con.txt", b"x"),
+            RawEntry::file("package/sub/Com1.js", b"x"),
+            RawEntry::file("package/LPT9", b"x"),
+            RawEntry::file("package/aux/x.js", b"x"),
+            RawEntry::file("package/x.", b"x"),
+            RawEntry::file("package/y ", b"x"),
+            RawEntry::file("package/dir./z", b"x"),
+            RawEntry::file("package/console.js", b"ok"),
+            RawEntry::file("package/com10.js", b"ok"),
+        ],
+        npm(),
+        Limits::default(),
+    );
+    let report = res.unwrap();
+    let rejected: Vec<&str> = report.rejected.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(
+        rejected,
+        vec![
+            "package/NUL",
+            "package/con.txt",
+            "package/sub/Com1.js",
+            "package/LPT9",
+            "package/aux/x.js",
+            "package/x.",
+            "package/y ",
+            "package/dir./z",
+        ]
+    );
+    assert!(out(&tmp).join("console.js").is_file());
+    assert!(out(&tmp).join("com10.js").is_file());
+    assert_eq!(report.files, 2);
+}

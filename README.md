@@ -37,7 +37,7 @@ prebuild-guard scan <PATH> [--format human|json|sarif] [--output FILE] [--deps] 
 |---|---|
 | `--format` | `human` (default): findings grouped by severity, one line each: `SEVERITY rule_id path:line title`. `json`: the full scan result. `sarif`: SARIF 2.1.0 for GitHub code scanning. |
 | `--output FILE` | Write the report to FILE instead of standard output. |
-| `--deps`, `--deps-only`, `--offline` | Also scan (or only scan) the source of the dependencies pinned in `Cargo.lock` / `package-lock.json`. `--offline` uses only the local cache. |
+| `--deps`, `--deps-only`, `--offline` | Also scan (or only scan) the source of the dependencies pinned in `Cargo.lock` and `package-lock.json` (or `npm-shrinkwrap.json`, which npm installs from when it exists). `yarn.lock`, `pnpm-lock.yaml`, `bun.lock*` and lock files below the root are reported as not scanned (PG-DEP-002). `--offline` uses only the local cache. |
 | `--rules FILE` | Load an extra rule pack (TOML, same format as `rules/default.toml`). Can be repeated. |
 | `--exclude GLOB` | Skip paths, gitignore style: `vendor` skips every `vendor` folder; `/docs` skips only the top-level one. Can be repeated. |
 | `--include-node-modules` | Also scan `node_modules/` (skipped by default). |
@@ -48,10 +48,22 @@ Exit codes: `0` = no finding at or above `--fail-on`, `1` = at least one, `2` = 
 invalid rule pack).
 
 What is read: every file under PATH except `node_modules/` (unless asked), `target/` folders that are real cargo build
-output (they hold `CACHEDIR.TAG` or `.rustc_info.json`; a planted `target/` folder is scanned), and the inside of `.git/`,
-where only `hooks/*` (not `*.sample`), `config` and `info/attributes` are read. Text checks apply to files up to 2 MB;
+output (they hold `CACHEDIR.TAG` or `.rustc_info.json`; a planted `target/` folder is scanned, and a skipped one is reported
+as PG-REPO-003), and the inside of `.git/`, where only `hooks/*` (not `*.sample`), `config` and `info/attributes` are read.
+Inside a skipped `target/` or `node_modules/` folder, the files that run anyway are still read: build scripts and the files
+they load, files that npm lifecycle scripts, VS Code tasks or dev container commands run, and `package.build` paths.
+Dependency scans never skip `target/`. Embedded bare git repositories (a folder with `HEAD`, `objects/` and `refs/`) and the
+folder a `.git` file points to (`gitdir: <path>`, inside PATH) are read like `.git/`.
+
+Text checks read at most 2 MB of each file; a longer text file is checked on its first 2 MB and reported as PG-REPO-004.
+A file with NUL bytes is still text when the rest is valid UTF-8 (the NULs are removed), so a NUL byte cannot hide a script.
 UTF-16 files are decoded. Snippets in reports are at most 200 characters long. Long base58/base64 runs are shown as
-`<redacted>`, and invisible characters are shown as `<U+XXXX>`.
+`<redacted>`, and invisible characters are shown as `<U+XXXX>`. The human report also writes control characters in file
+names (for example terminal escape sequences) as `<U+XXXX>`; JSON and SARIF keep the real names.
+
+SARIF locations are relative to the current working directory, so GitHub code scanning finds them when PATH is a
+subfolder. Findings inside a dependency's source point at the lock file entry of that dependency; the `deps/...` path is in
+the message and in a logical location.
 
 ## Rules
 
@@ -59,25 +71,30 @@ Run `prebuild-guard rules` for the full built-in list. Rules from the repository
 
 | Id | Severity | What it flags |
 |---|---|---|
-| PG-NPM-001 | High / Medium | `package.json` `preinstall`, `install` or `postinstall` script (High) or `prepare` script (Medium): npm runs it on `npm install`. |
+| PG-NPM-001 | Medium | A `package.json` script that npm runs on `npm install`: `preinstall`, `install`, `postinstall`, `prepublish`, `preprepare`, `prepare` or `postprepare`. |
 | PG-NPM-002 | High | A lifecycle script that uses curl, wget, `node -e`, PowerShell, base64 or a pipe into `sh`. |
-| PG-RUST-001 | Info | A Cargo build script (`build.rs` or `package.build`): it runs during `cargo build`. |
+| PG-NPM-003 | Medium | A `binding.gyp` next to `package.json`: `npm install` runs node-gyp, which builds native code. |
+| PG-RUST-001 | Info | A Cargo build script (`build.rs` next to a `[package]` Cargo.toml, or `package.build`): it runs during `cargo build`. |
 | PG-RUST-002 | Info | A procedural macro crate (`[lib] proc-macro = true`): it runs inside the compiler. |
-| PG-GIT-001 | High | An active hook in `.git/hooks`. |
-| PG-GIT-002 | Medium / High | A `filter=` attribute in `.gitattributes`; High when `.git/config` defines the filter's command. |
+| PG-GIT-001 | High | An active hook in `.git/hooks` (or in an embedded bare repository or `gitdir:` target). |
+| PG-GIT-002 | Medium / High / Info | A `filter=` attribute in `.gitattributes`; High when `.git/config` defines the filter's command; Info for `filter=lfs` with the standard git-lfs commands. |
 | PG-GIT-003 | High / Medium | A `.gitmodules` URL using `ext::`, `file://` or a local path (High), or an unknown host (Medium). |
-| PG-GIT-004 | High | `.git/config` sets `core.hooksPath`, `core.fsmonitor`, `core.sshCommand`, `core.pager` or a `!` alias. |
+| PG-GIT-004 | High | A git config key that runs a command: `core.hooksPath`, `core.fsmonitor` (a command, not a boolean), `core.sshCommand`, `core.pager`, `core.editor`, `core.gitProxy`, `diff.external`, `diff.<driver>.textconv`, `merge.<driver>.driver`, `filter.<driver>.process`, `credential.helper`, `gpg.program`, `sequence.editor`, or a `!` alias. |
+| PG-GIT-005 | Medium / High | `include.path` or `includeIf.<condition>.path` in a git config; High when the included repository file sets a PG-GIT-004 key. |
 | PG-IDE-001 | High | A `.vscode/tasks.json` task with `"runOn": "folderOpen"`. |
-| PG-IDE-002 | High / Medium | `devcontainer.json` `initializeCommand` (runs on the host, High) or `postCreate`/`postStart`/`postAttach` command (Medium). |
-| PG-BIN-001 | Medium | An ELF, PE or Mach-O executable in the tree. |
+| PG-IDE-002 | High / Medium | `devcontainer.json` `initializeCommand` (runs on the host, High) or `onCreate`/`updateContent`/`postCreate`/`postStart`/`postAttach` command (Medium). |
+| PG-BIN-001 | Low / Medium | An ELF, PE or Mach-O executable in the tree (Low); Medium when it is a git hook or an npm lifecycle script, a VS Code task or a dev container command runs it. |
 | PG-REPO-001 | High | A symbolic link that points outside the scanned folder. |
 | PG-REPO-002 | Medium / Info | The repository ships `.prebuildguardignore` (Medium when not applied, Info with `--respect-ignore-file`). |
-| PG-SHELL-001 | High | A download piped into a shell: `curl … \| sh`, `sh -c "$(curl …)"`, PowerShell `iwr … \| iex`. |
+| PG-REPO-003 | Low | A cargo build directory was skipped (with its file count). |
+| PG-REPO-004 | Low / Medium | A text file over the size limit was checked only on its first part; Medium when a build or install step runs it. |
+| PG-SHELL-001 | High | A download piped into a shell (`curl … \| sh`, `sh -c "$(curl …)"`, PowerShell `iwr … \| iex`) in shell scripts, package.json, git hooks, VS Code tasks, dev containers, Makefiles and source files. Never in Markdown or other docs. |
+| PG-SHELL-002 | Medium | The same in `.github/workflows/*.yml` and Dockerfiles, where installing a toolchain this way is common. |
 | PG-OBF-001 | Low | A base64 or hex run of 200+ characters in a source or script file (lock files are ignored). |
 | PG-JS-201 | High | `eval(` or `new Function(` within 200 characters of `atob` / `Buffer.from(…, 'base64')`. |
 | PG-AI-001 | Medium | Prompt-injection phrases aimed at AI coding agents ("ignore previous instructions", "do not tell the user", …). |
-| PG-AI-002 | High / Medium | Zero-width or bidirectional-control characters; High in AI-agent instruction files (`CLAUDE.md`, `AGENTS.md`, `.cursorrules`, `.windsurfrules`, `.clinerules`, `.github/copilot-instructions.md`). |
-| PG-SEC-001 | Medium | References to secret stores: `~/.ssh`, `id_rsa`, `.aws/credentials`, browser `Login Data` / `Local State`, MetaMask and Phantom extension folders. |
+| PG-AI-002 | High / Medium | Zero-width, bidirectional-control and tag characters (U+E0000–U+E007F, U+061C, U+180E, …); High in AI-agent instruction files (`CLAUDE.md`, `AGENTS.md`, `.cursorrules`, `.cursor/rules/*.mdc`, `.windsurfrules`, `.clinerules` and `.clinerules/`, `.github/copilot-instructions.md`). A joiner inside an emoji sequence (👨‍🦰) is not reported. |
+| PG-SEC-001 | Low | References to secret stores: `~/.ssh`, `id_rsa`, `.aws/credentials`, browser `Login Data` / `Local State`, MetaMask and Phantom extension folders. Comment lines are skipped. |
 
 The Rust build-script and JavaScript analyzers (PG-RUST-0xx, PG-JS-0xx), the Solana rules (PG-SOL-xxx) and the
 dependency checks (PG-DEP-xxx) are listed by `prebuild-guard rules`.
@@ -96,7 +113,39 @@ message = "Fetches remote code and runs it in a shell."
 ```
 
 A rule applies to a file when the file's kind is listed in `kinds` **or** its path matches one of `paths`. With neither
-key, the rule applies to every text file. Each rule reports at most 20 matches per file.
+key, the rule applies to every text file. Each rule reports at most 20 matches per file. `skip_comment_lines = true` drops
+matches on lines whose first non-space characters are `//`, `#`, `*` or `/*`.
+
+## GitHub Action
+
+```yaml
+- uses: actions/checkout@<sha>
+  with:
+    persist-credentials: false
+- uses: <owner>/prebuild-guard@<sha>
+  with:
+    path: .
+    deps: true
+    fail-on: high
+    exclude: |
+      tests/**
+      vendor/**
+```
+
+| Input | Default | Meaning |
+|---|---|---|
+| `path` | `.` | Directory to scan, relative to the workspace. |
+| `deps` | `true` | Also download, verify and scan the dependency sources. |
+| `fail-on` | `high` | Fail the step when a finding at or above this severity exists. |
+| `respect-ignore-file` | `false` | Apply the scanned repository's own `.prebuildguardignore`. Keep `false` for code you do not trust. |
+| `exclude` | (empty) | Paths to skip, one glob per line; each line becomes one `--exclude`. |
+| `upload-sarif` | `true` | Upload the SARIF report to code scanning (needs `security-events: write`). |
+
+The action never runs code from the scanned repository, and it is set up so the checkout cannot make it do so. The scanner
+is built in the action's own folder with `RUSTUP_TOOLCHAIN=stable`: otherwise rustup would honour a `rust-toolchain.toml`
+in the checkout, and a toolchain `path` there could be the repository's own `cargo`, which would run before the scan and
+could plant a fake scanner. The scanner is installed under `$RUNNER_TEMP` and called by that absolute path, never looked
+up on `PATH`. Inputs reach the scripts only through environment variables.
 
 ## Licence
 

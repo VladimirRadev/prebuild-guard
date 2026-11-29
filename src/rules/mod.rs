@@ -11,6 +11,7 @@
 //! paths = ["**/Makefile"]           # optional globs, relative to the scan root
 //! pattern = '(?i)\bcurl\b[^\n|]{0,300}\|\s*sh\b'
 //! message = "Fetches remote code and runs it in a shell."
+//! skip_comment_lines = false        # optional; true ignores matches on comment lines
 //! ```
 //!
 //! A rule applies to a text file when the file's kind is listed in `kinds` OR its path matches
@@ -66,6 +67,9 @@ pub struct RuleDef {
     pub paths: Option<Vec<String>>,
     pub pattern: String,
     pub message: String,
+    /// Ignore matches on lines whose first non-space characters are `//`, `#`, `*` or `/*`.
+    #[serde(default)]
+    pub skip_comment_lines: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -137,6 +141,9 @@ impl Rule {
         self.regex
             .find_iter(text)
             .filter(|m| !m.is_empty())
+            .filter(|m| {
+                !(self.def.skip_comment_lines && is_comment_line(text::line_at(text, m.start())))
+            })
             .take(MAX_FINDINGS_PER_RULE_PER_FILE)
             .map(|m| {
                 let (line, column) = text::line_col(text, m.start());
@@ -156,6 +163,12 @@ impl Rule {
             })
             .collect()
     }
+}
+
+/// A line whose first non-space characters are `//`, `#`, `*` or `/*`.
+pub fn is_comment_line(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with("//") || t.starts_with('#') || t.starts_with('*') || t.starts_with("/*")
 }
 
 /// Build a glob set in which `*` does not cross `/` and `**` does.
@@ -275,6 +288,7 @@ mod tests {
             origin: Origin::Repository,
             proc_macro_dirs: Vec::new(),
             lifecycle_script_targets: Vec::new(),
+            build_time_files: Vec::new(),
         }
     }
 
@@ -345,6 +359,24 @@ message = "m"
         assert_eq!(found[0].location.column, Some(7));
         assert_eq!(found[0].snippet.as_deref(), Some("two XYZ"));
         assert_eq!(found[0].severity, Severity::Medium);
+    }
+
+    #[test]
+    fn skip_comment_lines_drops_matches_on_comment_lines() {
+        let pack = RulePack::from_toml_str(
+            "[[rule]]\nid='PG-TEST-003'\ntitle='t'\nseverity='low'\npattern='XYZ'\nmessage='m'\nskip_comment_lines=true\n",
+        )
+        .unwrap();
+        let a = RegexAnalyzer::new(pack);
+        let f = file(
+            "a.rs",
+            FileKind::RustSource,
+            "// XYZ\n  # XYZ\n * XYZ\n/* XYZ */\nlet a = XYZ; // XYZ\n",
+        );
+        let found = a.analyze(&f, &ctx());
+        let lines: Vec<_> = found.iter().map(|f| f.location.line).collect();
+        assert_eq!(lines, vec![Some(5), Some(5)]);
+        assert!(is_comment_line("   //x") && !is_comment_line("x // y"));
     }
 
     #[test]

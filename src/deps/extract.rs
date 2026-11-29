@@ -1,8 +1,11 @@
 //! Safe extraction of a .crate or npm .tgz archive (both are tar.gz) into an empty directory.
 //!
 //! Only regular files and directories are written. Absolute paths, `..` components, symbolic
-//! links, hard links, device nodes and FIFOs are skipped and reported. Files are written without
-//! any exec bit. The archive's own metadata (owner, mode, mtime) is never applied.
+//! links, hard links, device nodes and FIFOs are skipped and reported. So are path components
+//! that Windows would read as a drive or an alternate data stream (any `:`), Windows device
+//! names (`CON`, `NUL`, `COM1`, ...) and components ending in a dot or a space. These checks are
+//! made on the path text, so they refuse the same entries on every platform. Files are written
+//! without any exec bit. The archive's own metadata (owner, mode, mtime) is never applied.
 
 use std::cell::Cell;
 use std::fs;
@@ -187,6 +190,13 @@ pub fn extract_tar_gz(
             }
         };
         let target = dest.join(&rel);
+        if !contained(dest, &target) {
+            report.rejected.push(Rejected {
+                path: shown,
+                reason: "path resolves outside the extraction directory".to_string(),
+            });
+            continue;
+        }
         if kind == T::Directory {
             if let Err(e) = fs::create_dir_all(&target) {
                 report.rejected.push(Rejected {
@@ -276,6 +286,11 @@ fn safe_relative_path(raw: &[u8], strip: &Strip) -> Result<Option<PathBuf>, Stri
     if parts.contains(&"..") {
         return Err("path contains a `..` component".to_string());
     }
+    for part in &parts {
+        if let Some(reason) = windows_unsafe_component(part) {
+            return Err(reason);
+        }
+    }
     let Some((first, rest)) = parts.split_first() else {
         return Ok(None);
     };
@@ -290,6 +305,46 @@ fn safe_relative_path(raw: &[u8], strip: &Strip) -> Result<Option<PathBuf>, Stri
     Ok(Some(rest.iter().collect()))
 }
 
+/// Why Windows would not treat `part` as a plain file or folder name, if it would not: a `:`
+/// (drive `C:` or alternate data stream `a:b`), a device name with or without an extension,
+/// or a trailing dot or space (Windows drops it, so two entries could name one file).
+fn windows_unsafe_component(part: &str) -> Option<String> {
+    if part.contains(':') {
+        return Some("path component contains `:` (a Windows drive or data stream)".to_string());
+    }
+    if part.ends_with('.') || part.ends_with(' ') {
+        return Some("path component ends with a dot or a space".to_string());
+    }
+    let stem = part.split('.').next().unwrap_or(part).trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    let device = matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].iter().any(|p| {
+        upper.strip_prefix(p).is_some_and(|n| {
+            matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
+                || matches!(n, "\u{b9}" | "\u{b2}" | "\u{b3}")
+        })
+    });
+    if device {
+        return Some(format!("path component `{part}` is a Windows device name"));
+    }
+    None
+}
+
+/// True when `target` is `dest` followed by one or more plain components: no root, drive prefix,
+/// `..` or `.`. `Path::join` replaces the base when the joined path has a prefix or root.
+fn contained(dest: &Path, target: &Path) -> bool {
+    use std::path::Component;
+    match target.strip_prefix(dest) {
+        Ok(rest) => {
+            rest.components().next().is_some()
+                && rest.components().all(|c| matches!(c, Component::Normal(_)))
+        }
+        Err(_) => false,
+    }
+}
+
 /// Lossy, single-line and at most 200 characters, for messages.
 fn printable(raw: &[u8]) -> String {
     let text = String::from_utf8_lossy(raw);
@@ -302,4 +357,55 @@ fn printable(raw: &[u8]) -> String {
         out.push('…');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsafe_windows_components_are_refused_by_text() {
+        for raw in [
+            "package/C:build.rs",
+            "package/C:/x",
+            "package/sub/C:x",
+            "package/C:../x",
+            "package/NUL",
+            "package/nul.tar.gz",
+            "package/COM\u{b9}",
+            "package/x.",
+            "package/x ",
+            "package/CON .txt",
+        ] {
+            assert!(
+                safe_relative_path(raw.as_bytes(), &Strip::FirstComponent).is_err(),
+                "{raw:?} accepted"
+            );
+        }
+        assert!(safe_relative_path(
+            "name-1.0.0/C:/x".as_bytes(),
+            &Strip::Exact("name-1.0.0".into())
+        )
+        .is_err());
+        for raw in [
+            "package/console.js",
+            "package/com0",
+            "package/lpt10",
+            "package/.x",
+        ] {
+            assert!(
+                safe_relative_path(raw.as_bytes(), &Strip::FirstComponent).is_ok(),
+                "{raw:?} refused"
+            );
+        }
+    }
+
+    #[test]
+    fn joined_target_must_stay_below_dest() {
+        let dest = Path::new("/cache/x");
+        assert!(contained(dest, &dest.join("a/b.rs")));
+        assert!(!contained(dest, Path::new("/elsewhere/b.rs")));
+        assert!(!contained(dest, &dest.join("a/../../b")));
+        assert!(!contained(dest, dest));
+    }
 }

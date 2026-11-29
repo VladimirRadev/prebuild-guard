@@ -1,11 +1,15 @@
 //! File classification: binary detection, text decoding and [`FileKind`].
 
+use super::context::Manifests;
 use crate::model::FileKind;
 use std::borrow::Cow;
-use std::collections::HashSet;
 
 /// How many leading bytes are checked for a NUL byte.
 const BINARY_PROBE_BYTES: usize = 8 * 1024;
+
+/// A file with NUL bytes is still text when at most this share (in percent) of the remaining
+/// bytes is invalid UTF-8.
+const MAX_INVALID_UTF8_PERCENT: usize = 5;
 
 /// The executable formats PG-BIN-001 reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,8 +57,11 @@ pub fn exec_format(bytes: &[u8]) -> Option<ExecFormat> {
     None
 }
 
-/// Decode `bytes` as text. `None` means binary: a NUL byte in the first 8 KB or an executable
-/// magic number. UTF-16 files with a byte-order mark are decoded (their BOM is dropped).
+/// Decode `bytes` as text. `None` means binary: an executable magic number, or NUL bytes in the
+/// first 8 KB together with more than 5 % invalid UTF-8 in the rest. A file whose NUL bytes are
+/// the only non-text content is decoded with the NULs removed, so a planted NUL cannot hide a
+/// script from the text rules (shells run such scripts). UTF-16 files with a byte-order mark
+/// are decoded (their BOM is dropped).
 pub fn decode_text(bytes: &[u8]) -> Option<Cow<'_, str>> {
     if let Some(text) = decode_utf16_bom(bytes) {
         return Some(Cow::Owned(text));
@@ -63,10 +70,15 @@ pub fn decode_text(bytes: &[u8]) -> Option<Cow<'_, str>> {
         return None;
     }
     let probe = &bytes[..bytes.len().min(BINARY_PROBE_BYTES)];
-    if probe.contains(&0) {
+    if !probe.contains(&0) {
+        return Some(String::from_utf8_lossy(bytes));
+    }
+    let stripped: Vec<u8> = bytes.iter().copied().filter(|&b| b != 0).collect();
+    let invalid: usize = stripped.utf8_chunks().map(|c| c.invalid().len()).sum();
+    if invalid * 100 > stripped.len() * MAX_INVALID_UTF8_PERCENT {
         return None;
     }
-    Some(String::from_utf8_lossy(bytes))
+    Some(Cow::Owned(String::from_utf8_lossy(&stripped).into_owned()))
 }
 
 fn decode_utf16_bom(bytes: &[u8]) -> Option<String> {
@@ -100,38 +112,61 @@ fn decode_utf16_bom(bytes: &[u8]) -> Option<String> {
     Some(text)
 }
 
-/// True when `rel_path` lies inside a `.git` directory.
+/// The part of `rel_path` below its last `.git` directory, if any.
 pub fn git_dir_part(rel_path: &str) -> Option<&str> {
-    if let Some(rest) = rel_path.strip_prefix(".git/") {
-        return Some(rest);
+    if let Some(i) = rel_path.rfind("/.git/") {
+        return Some(&rel_path[i + 6..]);
     }
-    rel_path.find("/.git/").map(|i| &rel_path[i + 6..])
+    rel_path.strip_prefix(".git/")
 }
 
-/// Classify a file. `binary` is true when [`decode_text`] returned `None`; `build_scripts`
-/// holds the custom `package.build` paths named by Cargo manifests.
-pub fn classify(
-    rel_path: &str,
-    text: Option<&str>,
-    binary: bool,
-    build_scripts: &HashSet<String>,
-) -> FileKind {
-    if binary {
-        return FileKind::Binary;
-    }
-    let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
-    if let Some(inner) = git_dir_part(rel_path) {
-        if inner.starts_with("hooks/") {
-            return FileKind::GitHook;
+/// The part of `rel_path` below the git directory that holds it: a `.git` folder or one of
+/// `git_dirs` (embedded bare repositories, `gitdir:` targets; `""` = the root). The innermost
+/// git directory wins.
+pub fn git_inner<'a>(rel_path: &'a str, git_dirs: &[String]) -> Option<&'a str> {
+    let mut best = git_dir_part(rel_path);
+    let mut best_start = best.map(|inner| rel_path.len() - inner.len());
+    for d in git_dirs {
+        let start = if d.is_empty() {
+            0
+        } else if rel_path.len() > d.len() + 1
+            && rel_path.starts_with(d.as_str())
+            && rel_path.as_bytes()[d.len()] == b'/'
+        {
+            d.len() + 1
+        } else {
+            continue;
+        };
+        if best_start.is_none_or(|b| start > b) {
+            best = Some(&rel_path[start..]);
+            best_start = Some(start);
         }
-        if inner == "config" {
+    }
+    best
+}
+
+/// Classify a file. `binary` is true when [`decode_text`] returned `None`; `m` holds the real
+/// package build scripts and the extra git directories.
+pub fn classify(rel_path: &str, text: Option<&str>, binary: bool, m: &Manifests) -> FileKind {
+    let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    if let Some(inner) = git_inner(rel_path, &m.git_dirs) {
+        // A hook stays a hook when it is a compiled program.
+        if let Some(hook) = inner.strip_prefix("hooks/") {
+            if !hook.contains('/') && !hook.ends_with(".sample") {
+                return FileKind::GitHook;
+            }
+        }
+        if !binary && inner == "config" {
             return FileKind::GitConfig;
         }
-        if inner == "info/attributes" {
+        if !binary && inner == "info/attributes" {
             return FileKind::GitAttributes;
         }
     }
-    if build_scripts.contains(rel_path) {
+    if binary {
+        return FileKind::Binary;
+    }
+    if m.build_scripts.contains(rel_path) {
         return FileKind::BuildRs;
     }
     let parent = rel_path.rsplit('/').nth(1).unwrap_or("");
@@ -139,7 +174,6 @@ pub fn classify(
     match name {
         ".gitattributes" => return FileKind::GitAttributes,
         ".gitmodules" => return FileKind::GitModules,
-        "build.rs" => return FileKind::BuildRs,
         "Cargo.toml" => return FileKind::CargoToml,
         "Cargo.lock" => return FileKind::CargoLock,
         "package.json" => return FileKind::PackageJson,
@@ -201,13 +235,14 @@ mod tests {
     use super::*;
 
     fn kind(path: &str, text: &str) -> FileKind {
-        classify(path, Some(text), false, &HashSet::new())
+        classify(path, Some(text), false, &Manifests::default())
     }
 
     #[test]
     fn kinds_by_name_and_extension() {
         assert_eq!(kind("src/main.rs", ""), FileKind::RustSource);
-        assert_eq!(kind("a/build.rs", ""), FileKind::BuildRs);
+        assert_eq!(kind("a/build.rs", ""), FileKind::RustSource);
+        assert_eq!(kind("idl/src/build.rs", ""), FileKind::RustSource);
         assert_eq!(kind("Cargo.toml", ""), FileKind::CargoToml);
         assert_eq!(kind("Cargo.lock", ""), FileKind::CargoLock);
         assert_eq!(kind("x/package.json", ""), FileKind::PackageJson);
@@ -237,15 +272,36 @@ mod tests {
         );
         assert_eq!(kind(".devcontainer.json", ""), FileKind::Devcontainer);
         assert_eq!(kind("README.md", ""), FileKind::Text);
-        assert_eq!(classify("x", None, true, &HashSet::new()), FileKind::Binary);
+        assert_eq!(
+            classify("x", None, true, &Manifests::default()),
+            FileKind::Binary
+        );
+        assert_eq!(
+            classify(".git/hooks/pre-commit", None, true, &Manifests::default()),
+            FileKind::GitHook
+        );
+        assert_eq!(kind(".git/hooks/pre-commit.sample", ""), FileKind::Text);
     }
 
     #[test]
-    fn custom_build_script_paths() {
-        let set: HashSet<String> = ["tools/gen.rs".to_string()].into();
+    fn build_scripts_and_extra_git_dirs() {
+        let m = Manifests {
+            build_scripts: ["tools/gen.rs".to_string(), "build.rs".to_string()].into(),
+            git_dirs: vec!["vendor/bare".into(), ".git/modules/sub".into()],
+            ..Manifests::default()
+        };
+        let k = |p: &str| classify(p, Some(""), false, &m);
+        assert_eq!(k("tools/gen.rs"), FileKind::BuildRs);
+        assert_eq!(k("build.rs"), FileKind::BuildRs);
+        assert_eq!(k("vendor/bare/config"), FileKind::GitConfig);
+        assert_eq!(k("vendor/bare/hooks/post-checkout"), FileKind::GitHook);
+        assert_eq!(k("vendor/bare/hooks/x.sample"), FileKind::Text);
+        assert_eq!(k("vendor/bareother/config"), FileKind::Text);
+        assert_eq!(k(".git/modules/sub/config"), FileKind::GitConfig);
+        assert_eq!(k(".git/modules/sub/hooks/pre-push"), FileKind::GitHook);
         assert_eq!(
-            classify("tools/gen.rs", Some(""), false, &set),
-            FileKind::BuildRs
+            k(".git/modules/sub/info/attributes"),
+            FileKind::GitAttributes
         );
     }
 
@@ -267,7 +323,9 @@ mod tests {
 
     #[test]
     fn binary_detection() {
-        assert!(decode_text(b"hello\0world").is_none());
+        assert_eq!(decode_text(b"hello\0world").as_deref(), Some("helloworld"));
+        let noise: Vec<u8> = (0..400u32).map(|i| (i * 37 % 256) as u8).collect();
+        assert!(decode_text(&noise).is_none());
         assert!(decode_text(b"\x7fELF no nul").is_none());
         assert!(decode_text("héllo".as_bytes()).is_some());
         let mut late_nul = vec![b'a'; BINARY_PROBE_BYTES + 10];

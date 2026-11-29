@@ -22,10 +22,10 @@ fn clean_fixture_scanned_in_place_has_no_findings() {
 // ---- PG-NPM-001 / PG-NPM-002 ----
 
 #[test]
-fn npm_install_lifecycle_scripts_are_high() {
+fn npm_install_lifecycle_scripts_are_medium() {
     let dir = fixture("repo_npm_lifecycle");
     let result = scan(dir.path());
-    let pre = expect_finding(&result, "PG-NPM-001", Severity::High, "package.json");
+    let pre = expect_finding(&result, "PG-NPM-001", Severity::Medium, "package.json");
     assert_eq!(pre.location.line, Some(6));
     assert!(pre.message.contains("preinstall"), "{}", pre.message);
     let post = with_rule(&result, "PG-NPM-001");
@@ -45,7 +45,7 @@ fn npm_prepare_script_is_medium() {
 fn npm_lifecycle_script_that_downloads_is_high() {
     let dir = fixture("repo_npm_download");
     let result = scan(dir.path());
-    expect_finding(&result, "PG-NPM-001", Severity::High, "package.json");
+    expect_finding(&result, "PG-NPM-001", Severity::Medium, "package.json");
     let f = expect_finding(&result, "PG-NPM-002", Severity::High, "package.json");
     assert!(f.message.contains("install"), "{}", f.message);
 }
@@ -209,7 +209,7 @@ fn devcontainer_commands_are_reported() {
 // ---- PG-BIN-001 ----
 
 #[test]
-fn executable_binaries_are_medium() {
+fn executable_binaries_are_low_by_default() {
     let dir = tempfile::TempDir::new().unwrap();
     let mut elf = b"\x7fELF\x02\x01\x01".to_vec();
     elf.resize(64, 0);
@@ -225,9 +225,9 @@ fn executable_binaries_are_medium() {
     write(dir.path(), "bin/tool.exe", &pe);
     write(dir.path(), "assets/data.bin", [0u8, 1, 2, 3, 0, 0]);
     let result = scan(dir.path());
-    expect_finding(&result, "PG-BIN-001", Severity::Medium, "bin/tool");
-    expect_finding(&result, "PG-BIN-001", Severity::Medium, "bin/tool-mac");
-    expect_finding(&result, "PG-BIN-001", Severity::Medium, "bin/tool.exe");
+    expect_finding(&result, "PG-BIN-001", Severity::Low, "bin/tool");
+    expect_finding(&result, "PG-BIN-001", Severity::Low, "bin/tool-mac");
+    expect_finding(&result, "PG-BIN-001", Severity::Low, "bin/tool.exe");
     assert_eq!(
         with_rule(&result, "PG-BIN-001").len(),
         3,
@@ -284,7 +284,7 @@ fn shipped_ignore_file_is_not_applied_and_is_reported() {
         ".prebuildguardignore",
     );
     assert!(f.message.contains("**"), "{}", f.message);
-    expect_finding(&result, "PG-NPM-001", Severity::High, "package.json");
+    expect_finding(&result, "PG-NPM-001", Severity::Medium, "package.json");
 }
 
 #[test]
@@ -462,10 +462,10 @@ fn prompt_injection_phrases_are_medium() {
 }
 
 #[test]
-fn secret_store_references_are_medium() {
+fn secret_store_references_are_low() {
     let dir = fixture("repo_regex_sec");
     let result = scan(dir.path());
-    expect_finding(&result, "PG-SEC-001", Severity::Medium, "src/paths.py");
+    expect_finding(&result, "PG-SEC-001", Severity::Low, "src/paths.py");
 
     let dir = tempfile::TempDir::new().unwrap();
     write(

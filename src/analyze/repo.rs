@@ -5,25 +5,31 @@
 use crate::model::{Analyzer, FileKind, Finding, Location, ScanContext, ScannedFile, Severity};
 use crate::rules::text;
 use crate::rules::RuleMeta;
-use crate::scan::classify::{exec_format, git_dir_part};
-use crate::scan::context::{split, LIFECYCLE_SCRIPTS};
+use crate::scan::classify::exec_format;
+use crate::scan::context::{resolve, split, Manifests, DEVCONTAINER_COMMANDS, LIFECYCLE_SCRIPTS};
+use crate::scan::walk::safe_file;
 use regex::Regex;
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::OnceLock;
 
 pub const NPM_LIFECYCLE: &str = "PG-NPM-001";
 pub const NPM_LIFECYCLE_FETCH: &str = "PG-NPM-002";
+pub const NPM_BINDING_GYP: &str = "PG-NPM-003";
 pub const RUST_BUILD_RS: &str = "PG-RUST-001";
 pub const RUST_PROC_MACRO: &str = "PG-RUST-002";
 pub const GIT_HOOK: &str = "PG-GIT-001";
 pub const GIT_FILTER: &str = "PG-GIT-002";
 pub const GIT_SUBMODULE: &str = "PG-GIT-003";
 pub const GIT_CONFIG: &str = "PG-GIT-004";
+pub const GIT_INCLUDE: &str = "PG-GIT-005";
 pub const IDE_TASK: &str = "PG-IDE-001";
 pub const IDE_DEVCONTAINER: &str = "PG-IDE-002";
 pub const BIN_EXEC: &str = "PG-BIN-001";
 pub const REPO_SYMLINK: &str = "PG-REPO-001";
 pub const REPO_IGNORE_FILE: &str = "PG-REPO-002";
+pub const REPO_BUILD_DIR: &str = "PG-REPO-003";
+pub const REPO_TRUNCATED: &str = "PG-REPO-004";
 pub const AI_HIDDEN_UNICODE: &str = "PG-AI-002";
 
 /// At most this many hidden-Unicode findings per file.
@@ -43,27 +49,38 @@ const AGENT_INSTRUCTION_FILES: [&str; 5] = [
 
 const T_NPM_001: &str = "npm lifecycle script runs on install";
 const T_NPM_002: &str = "npm lifecycle script downloads or decodes code";
+const T_NPM_003: &str = "binding.gyp present: node-gyp builds native code on install";
 const T_RUST_001: &str = "Cargo build script runs at build time";
 const T_RUST_002: &str = "Procedural macro crate runs at compile time";
 const T_GIT_001: &str = "Active git hook";
 const T_GIT_002: &str = "Git filter driver in attributes";
 const T_GIT_003: &str = "Risky git submodule URL";
 const T_GIT_004: &str = "Git config runs a command";
+const T_GIT_005: &str = "Git config includes another config file";
 const T_IDE_001: &str = "VS Code task runs when the folder opens";
 const T_IDE_002: &str = "Dev container lifecycle command";
 const T_BIN_001: &str = "Executable binary in the tree";
 const T_REPO_001: &str = "Symbolic link points outside the scanned folder";
 const T_REPO_002: &str = "Repository ships its own ignore file";
+const T_REPO_003: &str = "Build directory skipped";
+const T_REPO_004: &str = "File truncated for analysis";
 const T_AI_002: &str = "Hidden Unicode characters";
 
 /// The structural analyzers of this module.
 pub fn analyzers() -> Vec<Box<dyn Analyzer>> {
+    analyzers_for(&Manifests::default())
+}
+
+/// The structural analyzers, given the facts read from the scanned folder's manifests.
+pub fn analyzers_for(manifests: &Manifests) -> Vec<Box<dyn Analyzer>> {
     vec![
         Box::new(NpmAnalyzer),
         Box::new(RustCrateAnalyzer),
         Box::new(GitAnalyzer),
         Box::new(IdeAnalyzer),
-        Box::new(BinaryAnalyzer),
+        Box::new(BinaryAnalyzer {
+            run_by_tools: manifests.ide_targets.iter().cloned().collect(),
+        }),
         Box::new(HiddenUnicodeAnalyzer),
     ]
 }
@@ -73,20 +90,24 @@ pub fn analyzers() -> Vec<Box<dyn Analyzer>> {
 pub fn rules() -> Vec<RuleMeta> {
     use Severity::*;
     [
-        (NPM_LIFECYCLE, High, T_NPM_001, "package.json defines preinstall, install or postinstall (High) or prepare (Medium); npm runs it automatically on `npm install`."),
+        (NPM_LIFECYCLE, Medium, T_NPM_001, "package.json defines a script that npm runs automatically on `npm install`: preinstall, install, postinstall, prepublish, preprepare, prepare or postprepare."),
         (NPM_LIFECYCLE_FETCH, High, T_NPM_002, "An npm lifecycle script uses curl, wget, `node -e`, PowerShell, base64 or a pipe into sh."),
-        (RUST_BUILD_RS, Info, T_RUST_001, "A Cargo build script (build.rs) runs with your user's rights during `cargo build`."),
+        (NPM_BINDING_GYP, Medium, T_NPM_003, "A binding.gyp file next to package.json: `npm install` runs node-gyp, which compiles and links native code from the package."),
+        (RUST_BUILD_RS, Info, T_RUST_001, "A Cargo build script (build.rs next to a [package] Cargo.toml, or package.build) runs with your user's rights during `cargo build`."),
         (RUST_PROC_MACRO, Info, T_RUST_002, "A crate with `[lib] proc-macro = true` runs code inside the compiler during `cargo build`."),
-        (GIT_HOOK, High, T_GIT_001, "A file in .git/hooks that git runs automatically (sample hooks are ignored)."),
-        (GIT_FILTER, High, T_GIT_002, "A `filter=` attribute in .gitattributes (Medium); High when .git/config defines that filter's smudge, clean or process command."),
+        (GIT_HOOK, High, T_GIT_001, "A file in a git hooks folder (.git/hooks, an embedded bare repository or a gitdir: target) that git runs automatically (sample hooks are ignored)."),
+        (GIT_FILTER, High, T_GIT_002, "A `filter=` attribute in .gitattributes (Medium); High when .git/config defines that filter's smudge, clean or process command. `filter=lfs` with the standard git-lfs commands is Info."),
         (GIT_SUBMODULE, High, T_GIT_003, "A .gitmodules URL using the ext:: or file:// transport or a local path (High), or a host other than github.com, gitlab.com, bitbucket.org and codeberg.org (Medium)."),
-        (GIT_CONFIG, High, T_GIT_004, ".git/config sets core.hooksPath, core.fsmonitor, core.sshCommand or core.pager, or defines a shell (`!`) alias."),
+        (GIT_CONFIG, High, T_GIT_004, "A git config sets a key that makes git run a command: core.hooksPath, core.fsmonitor (a command, not a boolean), core.sshCommand, core.pager, core.editor, core.gitProxy, diff.external, diff.<driver>.textconv, merge.<driver>.driver, filter.<driver>.process, credential.helper, gpg.program, sequence.editor, or a shell (`!`) alias."),
+        (GIT_INCLUDE, High, T_GIT_005, "A git config has include.path or includeIf.<condition>.path (Medium); High when the included file is inside the repository and sets a key that runs a command."),
         (IDE_TASK, High, T_IDE_001, "A .vscode/tasks.json task with runOptions.runOn = folderOpen runs as soon as the folder is opened."),
-        (IDE_DEVCONTAINER, High, T_IDE_002, "devcontainer.json initializeCommand runs on the host (High); postCreateCommand, postStartCommand and postAttachCommand run in the container (Medium)."),
-        (BIN_EXEC, Medium, T_BIN_001, "An ELF, PE or Mach-O executable is part of the tree."),
+        (IDE_DEVCONTAINER, High, T_IDE_002, "devcontainer.json initializeCommand runs on the host (High); onCreateCommand, updateContentCommand, postCreateCommand, postStartCommand and postAttachCommand run in the container (Medium)."),
+        (BIN_EXEC, Medium, T_BIN_001, "An ELF, PE or Mach-O executable is part of the tree (Low); Medium when it is a git hook or an npm lifecycle script, a VS Code task or a dev container command runs it."),
         (REPO_SYMLINK, High, T_REPO_001, "A symbolic link whose target resolves outside the scanned folder."),
         (REPO_IGNORE_FILE, Medium, T_REPO_002, "The repository ships .prebuildguardignore. It is not applied unless --respect-ignore-file is given (then Info)."),
-        (AI_HIDDEN_UNICODE, High, T_AI_002, "Zero-width or bidirectional-control characters (U+200B-U+200F, U+202A-U+202E, U+2060-U+2064, U+2066-U+2069, U+FEFF not at file start). High in AI-agent instruction files, Medium elsewhere."),
+        (REPO_BUILD_DIR, Low, T_REPO_003, "A cargo build directory (target/ with CACHEDIR.TAG or .rustc_info.json) was skipped in a repository scan. Files inside it that a build script, an install script or Cargo.toml names are still scanned."),
+        (REPO_TRUNCATED, Medium, T_REPO_004, "A text file is larger than the size limit; only its first part was analysed (Low). Medium when a build or install step runs the file."),
+        (AI_HIDDEN_UNICODE, High, T_AI_002, "Zero-width, bidirectional-control or tag characters (U+200B-U+200F, U+202A-U+202E, U+2060-U+2064, U+2066-U+2069, U+061C, U+180E, U+E0000-U+E007F, U+FEFF not at file start). A joiner inside an emoji sequence and an emoji flag tag sequence are not reported. High in AI-agent instruction files, Medium elsewhere."),
     ]
     .into_iter()
     .map(|(id, sev, title, desc)| RuleMeta::new(id, sev, title, desc))
@@ -167,10 +188,14 @@ impl Analyzer for NpmAnalyzer {
     }
 
     fn applies_to(&self, file: &ScannedFile<'_>, _ctx: &ScanContext) -> bool {
-        file.kind == FileKind::PackageJson && file.text.is_some()
+        (file.kind == FileKind::PackageJson && file.text.is_some())
+            || split(file.rel_path).1 == "binding.gyp"
     }
 
     fn analyze(&self, file: &ScannedFile<'_>, ctx: &ScanContext) -> Vec<Finding> {
+        if split(file.rel_path).1 == "binding.gyp" {
+            return binding_gyp(file, ctx).into_iter().collect();
+        }
         let Some(text) = file.text else {
             return Vec::new();
         };
@@ -187,14 +212,9 @@ impl Analyzer for NpmAnalyzer {
             };
             let line = script_key_offset(text, key).map(|o| line_of(text, o));
             let snippet = line.and_then(|l| line_snippet(text, l));
-            let severity = if key == "prepare" {
-                Severity::Medium
-            } else {
-                Severity::High
-            };
             out.push(finding(
                 NPM_LIFECYCLE,
-                severity,
+                Severity::Medium,
                 T_NPM_001,
                 format!(
                     "The `{key}` script runs automatically on `npm install`: {}",
@@ -235,6 +255,31 @@ impl Analyzer for NpmAnalyzer {
         }
         out
     }
+}
+
+/// PG-NPM-003 for a `binding.gyp` next to a `package.json`.
+fn binding_gyp(file: &ScannedFile<'_>, ctx: &ScanContext) -> Option<Finding> {
+    let (dir, _) = split(file.rel_path);
+    let manifest = if dir.is_empty() {
+        "package.json".to_string()
+    } else {
+        format!("{dir}/package.json")
+    };
+    safe_file(&ctx.root, &manifest)?;
+    Some(finding(
+        NPM_BINDING_GYP,
+        Severity::Medium,
+        T_NPM_003,
+        format!(
+            "{} sits next to {manifest}: `npm install` runs node-gyp, which compiles and links the native code this file describes (unless the package defines its own install script).",
+            file.rel_path
+        ),
+        file.rel_path,
+        None,
+        None,
+        None,
+        ctx,
+    ))
 }
 
 // ---------------------------------------------------------------- Rust (PG-RUST-001/002)
@@ -406,13 +451,12 @@ impl Analyzer for GitAnalyzer {
                 | FileKind::GitAttributes
                 | FileKind::GitModules
                 | FileKind::GitConfig
-        ) || (file.kind == FileKind::Binary
-            && git_dir_part(file.rel_path).is_some_and(|p| p.starts_with("hooks/")))
+        )
     }
 
     fn analyze(&self, file: &ScannedFile<'_>, ctx: &ScanContext) -> Vec<Finding> {
         match file.kind {
-            FileKind::GitHook | FileKind::Binary => vec![git_hook(file, ctx)],
+            FileKind::GitHook => vec![git_hook(file, ctx)],
             FileKind::GitAttributes => git_attributes(file, ctx),
             FileKind::GitModules => git_modules(file, ctx),
             FileKind::GitConfig => git_config(file, ctx),
@@ -490,7 +534,16 @@ fn git_attributes(file: &ScannedFile<'_>, ctx: &ScanContext) -> Vec<Finding> {
                         && matches!(e.key.as_str(), "smudge" | "clean" | "process")
                 })
                 .collect();
-            let (severity, message) = if commands.is_empty() {
+            let standard_lfs =
+                name == "lfs" && commands.iter().all(|e| is_git_lfs_command(&e.value));
+            let (severity, message) = if standard_lfs {
+                (
+                    Severity::Info,
+                    format!(
+                        "Files matching `{pattern}` are stored with Git LFS (filter=lfs). Git runs git-lfs for them on checkout and add."
+                    ),
+                )
+            } else if commands.is_empty() {
                 (
                     Severity::Medium,
                     format!(
@@ -623,51 +676,220 @@ fn git_modules(file: &ScannedFile<'_>, ctx: &ScanContext) -> Vec<Finding> {
         .collect()
 }
 
+/// `git-lfs ...` or `git lfs ...`: the commands `git lfs install` writes.
+fn is_git_lfs_command(value: &str) -> bool {
+    let v = value.trim_start();
+    v.starts_with("git-lfs ") || v.starts_with("git lfs ") || v == "git-lfs"
+}
+
+/// A git boolean (`core.fsmonitor = true` uses git's own monitor and runs no command).
+fn is_git_bool(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "true" | "false" | "yes" | "no" | "on" | "off" | "1" | "0" | ""
+    )
+}
+
+/// Why a git-config entry makes git run a command, or `None`.
+fn command_key_reason(e: &GitConfigEntry) -> Option<&'static str> {
+    let value = e.value.trim();
+    Some(
+        match (e.section.as_str(), e.subsection.as_deref(), e.key.as_str()) {
+            ("core", None, "hookspath") => {
+                "points git at a different hooks folder, whose scripts git runs automatically"
+            }
+            ("core", None, "fsmonitor") if !is_git_bool(value) => {
+                "sets a file-system monitor command, which git runs on `git status` and most other commands"
+            }
+            ("core", None, "sshcommand") => {
+                "replaces the ssh command, which git runs on every fetch and push"
+            }
+            ("core", None, "pager") => {
+                "sets the pager command, which git runs whenever it shows long output"
+            }
+            ("core", None, "editor") => {
+                "sets the editor command, which git runs for commit messages and interactive commands"
+            }
+            ("core", None, "gitproxy") => {
+                "sets a proxy command, which git runs to connect to git:// remotes"
+            }
+            ("diff", None, "external") => {
+                "sets an external diff command, which git runs on `git diff`"
+            }
+            ("diff", Some(_), "textconv") => {
+                "sets a text-conversion command, which git runs whenever it shows a diff of matching files"
+            }
+            ("merge", Some(_), "driver") => {
+                "sets a merge driver command, which git runs when it merges matching files"
+            }
+            ("filter", Some(sub), "process") if !(sub == "lfs" && is_git_lfs_command(value)) => {
+                "sets a long-running filter process, which git starts on checkout and add"
+            }
+            ("credential", _, "helper") => {
+                "sets a credential helper command, which git runs whenever it needs a password or token"
+            }
+            ("gpg", _, "program") => {
+                "sets the signing program, which git runs to sign or verify commits and tags"
+            }
+            ("sequence", None, "editor") => {
+                "sets the rebase sequence editor, which git runs on `git rebase -i`"
+            }
+            ("alias", _, _) if value.starts_with('!') => {
+                "defines a shell alias, which runs a shell command"
+            }
+            _ => return None,
+        },
+    )
+}
+
+fn full_key(e: &GitConfigEntry) -> String {
+    match &e.subsection {
+        Some(sub) => format!("{}.{}.{}", e.section, sub, e.key),
+        None => format!("{}.{}", e.section, e.key),
+    }
+}
+
+fn is_include(e: &GitConfigEntry) -> bool {
+    e.key == "path"
+        && ((e.section == "include" && e.subsection.is_none())
+            || (e.section == "includeif" && e.subsection.is_some()))
+}
+
 fn git_config(file: &ScannedFile<'_>, ctx: &ScanContext) -> Vec<Finding> {
     let Some(text) = file.text else {
         return Vec::new();
     };
-    parse_git_config(text)
-        .into_iter()
-        .filter_map(|e| {
-            let why = match (e.section.as_str(), e.subsection.as_deref(), e.key.as_str()) {
-                ("core", None, "hookspath") => {
-                    "points git at a different hooks folder, whose scripts git runs automatically"
-                }
-                ("core", None, "fsmonitor") => {
-                    "sets a file-system monitor command, which git runs on `git status` and most other commands"
-                }
-                ("core", None, "sshcommand") => {
-                    "replaces the ssh command, which git runs on every fetch and push"
-                }
-                ("core", None, "pager") => {
-                    "sets the pager command, which git runs whenever it shows long output"
-                }
-                ("alias", _, _) if e.value.trim_start().starts_with('!') => {
-                    "defines a shell alias, which runs a shell command"
-                }
-                _ => return None,
-            };
-            let full_key = match &e.subsection {
-                Some(sub) => format!("{}.{}.{}", e.section, sub, e.key),
-                None => format!("{}.{}", e.section, e.key),
-            };
-            Some(finding(
-                GIT_CONFIG,
-                Severity::High,
-                T_GIT_004,
-                format!(
-                    "`{full_key} = {}` {why}. A cloned repository never ships .git/config, so this one came with an archive or was planted.",
-                    show(&e.value)
-                ),
-                file.rel_path,
-                Some(e.line),
-                None,
-                line_snippet(text, e.line),
-                ctx,
-            ))
-        })
-        .collect()
+    let entries = parse_git_config(text);
+    let mut out = Vec::new();
+    for e in &entries {
+        if is_include(e) {
+            out.push(git_include(file, text, e, ctx));
+            continue;
+        }
+        let Some(why) = command_key_reason(e) else {
+            continue;
+        };
+        out.push(finding(
+            GIT_CONFIG,
+            Severity::High,
+            T_GIT_004,
+            format!(
+                "`{} = {}` {why}. A cloned repository never ships its git config, so this one came with an archive or was planted.",
+                full_key(e),
+                show(&e.value)
+            ),
+            file.rel_path,
+            Some(e.line),
+            None,
+            line_snippet(text, e.line),
+            ctx,
+        ));
+    }
+    out
+}
+
+/// The path (relative to the root) of the file an include entry of `config_rel` names, when
+/// it is inside the scanned folder.
+fn include_target(root: &Path, config_rel: &str, value: &str) -> Option<String> {
+    let v = value.trim();
+    if v.starts_with('~') {
+        return None;
+    }
+    let v = v.replace('\\', "/");
+    if v.starts_with('/') || v.contains(':') {
+        let canonical = root.canonicalize().ok()?;
+        let inside = Path::new(&v).strip_prefix(&canonical).ok()?;
+        let parts: Vec<String> = inside
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        return resolve("", &parts.join("/"));
+    }
+    resolve(split(config_rel).0, &v)
+}
+
+/// The command-running keys (`key (line N)`) set by the git config `rel` and by the files it
+/// includes, up to git's include depth of 10.
+fn included_command_keys(
+    root: &Path,
+    rel: &str,
+    depth: usize,
+    seen: &mut HashSet<String>,
+) -> Vec<String> {
+    if depth > 10 || !seen.insert(rel.to_string()) {
+        return Vec::new();
+    }
+    let Some(abs) = safe_file(root, rel) else {
+        return Vec::new();
+    };
+    let Some(text) = std::fs::metadata(&abs)
+        .ok()
+        .filter(|m| m.len() <= 1_000_000)
+        .and_then(|_| std::fs::read(&abs).ok())
+    else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&text);
+    let mut out = Vec::new();
+    for e in parse_git_config(&text) {
+        if is_include(&e) {
+            if let Some(next) = include_target(root, rel, &e.value) {
+                out.extend(included_command_keys(root, &next, depth + 1, seen));
+            }
+        } else if command_key_reason(&e).is_some() {
+            out.push(format!("{} in {rel} (line {})", full_key(&e), e.line));
+        }
+    }
+    out
+}
+
+/// PG-GIT-005 for one `include.path` / `includeIf.<condition>.path` entry.
+fn git_include(
+    file: &ScannedFile<'_>,
+    text: &str,
+    e: &GitConfigEntry,
+    ctx: &ScanContext,
+) -> Finding {
+    let key = full_key(e);
+    let target = include_target(&ctx.root, file.rel_path, &e.value);
+    let keys = target
+        .as_deref()
+        .map(|t| included_command_keys(&ctx.root, t, 0, &mut HashSet::new()))
+        .unwrap_or_default();
+    let (severity, message) = if keys.is_empty() {
+        let place = match &target {
+            Some(t) => format!("the repository file {t}"),
+            None => "a file outside the repository".to_string(),
+        };
+        (
+            Severity::Medium,
+            format!(
+                "`{key} = {}` makes git also read {place}. Settings in an included file can make git run commands; check it before you run git here.",
+                show(&e.value)
+            ),
+        )
+    } else {
+        (
+            Severity::High,
+            format!(
+                "`{key} = {}` makes git read {}, which sets keys that run commands: {}.",
+                show(&e.value),
+                target.as_deref().unwrap_or_default(),
+                keys.iter().map(|k| show(k)).collect::<Vec<_>>().join("; ")
+            ),
+        )
+    };
+    finding(
+        GIT_INCLUDE,
+        severity,
+        T_GIT_005,
+        message,
+        file.rel_path,
+        Some(e.line),
+        None,
+        line_snippet(text, e.line),
+        ctx,
+    )
 }
 
 // ---------------------------------------------------------------- IDE (PG-IDE-001/002)
@@ -767,7 +989,7 @@ fn remove_trailing_commas(src: &str) -> String {
 }
 
 /// A JSON command value (string, array or object of commands) as one line of text.
-fn command_text(v: &serde_json::Value) -> String {
+pub fn command_text(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::String(s) => s.clone(),
         serde_json::Value::Array(a) => a.iter().map(command_text).collect::<Vec<_>>().join(" "),
@@ -867,11 +1089,21 @@ fn devcontainer(
     json: &serde_json::Value,
     ctx: &ScanContext,
 ) -> Vec<Finding> {
-    const KEYS: [(&str, Severity, &str); 4] = [
+    const KEYS: [(&str, Severity, &str); 6] = [
         (
             "initializeCommand",
             Severity::High,
             "runs on your host machine, outside the container, before the container is created",
+        ),
+        (
+            "onCreateCommand",
+            Severity::Medium,
+            "runs inside the container when it is first created",
+        ),
+        (
+            "updateContentCommand",
+            Severity::Medium,
+            "runs inside the container after it is created and whenever its content is updated",
         ),
         (
             "postCreateCommand",
@@ -889,6 +1121,7 @@ fn devcontainer(
             "runs inside the container every time a tool attaches to it",
         ),
     ];
+    debug_assert!(KEYS.iter().map(|k| k.0).eq(DEVCONTAINER_COMMANDS));
     let mut out = Vec::new();
     for (key, severity, why) in KEYS {
         let Some(value) = json.get(key) else {
@@ -915,7 +1148,11 @@ fn devcontainer(
 
 // ---------------------------------------------------------------- binaries (PG-BIN-001)
 
-pub struct BinaryAnalyzer;
+/// PG-BIN-001. `run_by_tools` holds the files that VS Code tasks and dev container commands run.
+#[derive(Default)]
+pub struct BinaryAnalyzer {
+    pub run_by_tools: HashSet<String>,
+}
 
 impl Analyzer for BinaryAnalyzer {
     fn id(&self) -> &'static str {
@@ -923,23 +1160,37 @@ impl Analyzer for BinaryAnalyzer {
     }
 
     fn applies_to(&self, file: &ScannedFile<'_>, _ctx: &ScanContext) -> bool {
-        file.kind == FileKind::Binary
+        matches!(file.kind, FileKind::Binary | FileKind::GitHook)
     }
 
     fn analyze(&self, file: &ScannedFile<'_>, ctx: &ScanContext) -> Vec<Finding> {
         let Some(format) = exec_format(file.bytes) else {
             return Vec::new();
         };
+        let rel = file.rel_path;
+        let runner = if file.kind == FileKind::GitHook {
+            Some("git runs it as a hook")
+        } else if ctx.lifecycle_script_targets.iter().any(|t| t == rel) {
+            Some("an npm lifecycle script runs it on `npm install`")
+        } else if self.run_by_tools.contains(rel) {
+            Some("a VS Code task or a dev container command runs it")
+        } else {
+            None
+        };
+        let (severity, why) = match runner {
+            Some(r) => (Severity::Medium, format!("{r}.")),
+            None => (
+                Severity::Low,
+                "No install script, IDE task or git hook of this repository runs it; check that no build step does."
+                    .to_string(),
+            ),
+        };
         vec![finding(
             BIN_EXEC,
-            Severity::Medium,
+            severity,
             T_BIN_001,
-            format!(
-                "{} is an {}. Source repositories rarely need prebuilt executables; a build step or script may run it.",
-                file.rel_path,
-                format.name()
-            ),
-            file.rel_path,
+            format!("{rel} is an {}. {why}", format.name()),
+            rel,
             None,
             None,
             None,
@@ -1056,14 +1307,129 @@ pub fn ignore_file_finding(patterns: &[String], applied: bool, ctx: &ScanContext
     )
 }
 
+// ---------------------------------------------------------------- skipped / truncated (PG-REPO-003/004)
+
+/// PG-REPO-003: a cargo build directory was skipped. `scanned` files inside it were read anyway
+/// because a build script, an install script or Cargo.toml names them.
+pub fn skipped_build_dir_finding(
+    rel: &str,
+    total: u64,
+    scanned: usize,
+    ctx: &ScanContext,
+) -> Finding {
+    finding(
+        REPO_BUILD_DIR,
+        Severity::Low,
+        T_REPO_003,
+        format!(
+            "skipped build directory {rel} ({total} files): it holds cargo build output. {scanned} file(s) inside it were scanned because a build script, an install script or Cargo.toml names them. Delete the folder if you did not build this repository yourself."
+        ),
+        rel,
+        None,
+        None,
+        None,
+        ctx,
+    )
+}
+
+/// PG-REPO-004: only the first `max` bytes of a text file were analysed. Medium when a build or
+/// install step runs the file (`runs`).
+pub fn truncated_finding(rel: &str, max: u64, runs: bool, ctx: &ScanContext) -> Finding {
+    let (severity, why) = if runs {
+        (
+            Severity::Medium,
+            " A build or install step runs this file, so read the rest of it by hand.",
+        )
+    } else {
+        (Severity::Low, "")
+    };
+    finding(
+        REPO_TRUNCATED,
+        severity,
+        T_REPO_004,
+        format!(
+            "file truncated for analysis: {rel} is larger than {max} bytes; only its first {max} bytes were checked.{why}"
+        ),
+        rel,
+        None,
+        None,
+        None,
+        ctx,
+    )
+}
+
 // ---------------------------------------------------------------- hidden Unicode (PG-AI-002)
 
 /// True for the files AI coding agents read as instructions.
 pub fn is_agent_instruction_file(rel_path: &str) -> bool {
     let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    let under = |dir: &str| {
+        rel_path.starts_with(&format!("{dir}/")) || rel_path.contains(&format!("/{dir}/"))
+    };
     AGENT_INSTRUCTION_FILES.contains(&name)
         || rel_path == ".github/copilot-instructions.md"
         || rel_path.ends_with("/.github/copilot-instructions.md")
+        || under(".clinerules")
+        || (name.ends_with(".mdc") && under(".cursor/rules"))
+}
+
+/// Characters that are, or follow, an emoji in a joiner (U+200D) sequence such as 👨‍🦰.
+fn is_emoji(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x00A9
+            | 0x00AE
+            | 0x203C
+            | 0x2049
+            | 0x2122
+            | 0x2139
+            | 0x2194..=0x21AA
+            | 0x231A..=0x23FF
+            | 0x24C2
+            | 0x25AA..=0x27BF
+            | 0x2934..=0x2935
+            | 0x2B05..=0x2B55
+            | 0x3030
+            | 0x303D
+            | 0x3297
+            | 0x3299
+            | 0x1F000..=0x1FAFF
+    )
+}
+
+fn is_tag(c: char) -> bool {
+    ('\u{E0000}'..='\u{E007F}').contains(&c)
+}
+
+/// True for a hidden character that is part of a normal emoji: a joiner between two emoji
+/// (after an optional U+FE0F), or a tag in a flag sequence such as 🏴 + `gbeng` + U+E007F.
+fn in_emoji_sequence(chars: &[char], i: usize) -> bool {
+    let c = chars[i];
+    if c == '\u{200D}' {
+        let prev = i.checked_sub(1).map(|p| chars[p]);
+        let prev_ok = prev.is_some_and(|p| is_emoji(p) || p == '\u{FE0F}');
+        let next_ok = chars.get(i + 1).is_some_and(|&n| is_emoji(n));
+        return prev_ok && next_ok;
+    }
+    if !is_tag(c) {
+        return false;
+    }
+    let mut start = i;
+    while start > 0 && is_tag(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = i;
+    while end + 1 < chars.len() && is_tag(chars[end + 1]) {
+        end += 1;
+    }
+    let run = &chars[start..=end];
+    start > 0
+        && chars[start - 1] == '\u{1F3F4}'
+        && run.len() <= 8
+        && run.last() == Some(&'\u{E007F}')
+        && run[..run.len() - 1].iter().all(|&t| {
+            ('\u{E0030}'..='\u{E0039}').contains(&t) || ('\u{E0061}'..='\u{E007A}').contains(&t)
+        })
 }
 
 pub struct HiddenUnicodeAnalyzer;
@@ -1093,8 +1459,12 @@ impl Analyzer for HiddenUnicodeAnalyzer {
             let mut first_col: Option<usize> = None;
             let mut points: Vec<char> = Vec::new();
             let mut count = 0usize;
+            let chars: Vec<char> = line.chars().collect();
             for (col, (off, c)) in line.char_indices().enumerate() {
-                if !text::is_hidden_char(c) || (c == '\u{FEFF}' && line_start + off == 0) {
+                if !text::is_hidden_char(c)
+                    || (c == '\u{FEFF}' && line_start + off == 0)
+                    || in_emoji_sequence(&chars, col)
+                {
                     continue;
                 }
                 count += 1;
@@ -1196,13 +1566,17 @@ mod tests {
             "x/.github/copilot-instructions.md"
         ));
         assert!(!is_agent_instruction_file("docs/copilot-instructions.md"));
+        assert!(is_agent_instruction_file(".clinerules/a.md"));
+        assert!(is_agent_instruction_file("x/.cursor/rules/a/b.mdc"));
+        assert!(!is_agent_instruction_file(".cursor/rules/a.md"));
+        assert!(!is_agent_instruction_file("x.clinerules/a.md"));
         assert!(!is_agent_instruction_file("README.md"));
     }
 
     #[test]
     fn rule_list_is_complete() {
         let ids: Vec<String> = rules().into_iter().map(|r| r.id).collect();
-        assert_eq!(ids.len(), 14);
+        assert_eq!(ids.len(), 18);
         for id in [
             NPM_LIFECYCLE,
             GIT_CONFIG,

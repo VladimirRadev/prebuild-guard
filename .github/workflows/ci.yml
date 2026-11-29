@@ -45,7 +45,8 @@ jobs:
       - run: cargo test
 
   # Scans this repository and its dependency sources with the action in this repository.
-  # .prebuildguardignore keeps tests/ out (fixtures and inline fixture strings).
+  # `exclude: tests/**` keeps the test fixtures (and inline fixture strings) out; the
+  # repository's own ignore file is not trusted (respect-ignore-file stays "false").
   self-scan:
     runs-on: ubuntu-latest
     permissions:
@@ -65,5 +66,6 @@ jobs:
           path: .
           deps: true
           fail-on: high
+          exclude: tests/**
           # A pull request from a fork gets a read-only token and cannot upload SARIF.
           upload-sarif: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}

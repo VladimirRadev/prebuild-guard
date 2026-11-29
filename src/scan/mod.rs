@@ -7,10 +7,11 @@ pub mod classify;
 pub mod context;
 pub mod walk;
 
-use crate::analyze::{all_analyzers, repo};
-use crate::model::{Finding, Origin, ScanContext, ScannedFile};
+use crate::analyze::{repo, scan_analyzers};
+use crate::model::{Ecosystem, Finding, Origin, ScanContext, ScannedFile};
 use crate::rules::RulePack;
 use anyhow::Context as _;
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -41,11 +42,27 @@ impl Default for ScanOptions {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct ScanResult {
     pub root: String,
     pub files_scanned: u64,
     pub findings: Vec<Finding>,
+    /// Where each scanned dependency is pinned. The SARIF report uses it to point dependency
+    /// findings at the repository's lock file. Not part of the JSON report.
+    #[serde(skip)]
+    pub lock_entries: Vec<LockEntry>,
+}
+
+/// A dependency's entry in a lock file of the scanned repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockEntry {
+    pub ecosystem: Ecosystem,
+    pub name: String,
+    pub version: String,
+    /// Path of the lock file relative to the scan root.
+    pub lock_file: String,
+    /// 1-based line of the package entry, when known.
+    pub line: Option<u32>,
 }
 
 /// Scan the directory `root`. Every finding carries `origin`.
@@ -62,36 +79,59 @@ pub fn scan_path(root: &Path, origin: Origin, opts: &ScanOptions) -> anyhow::Res
     for file in &opts.extra_rule_files {
         pack.extend(RulePack::from_file(file)?);
     }
-    let analyzers = all_analyzers(pack);
 
     let ignore_patterns = read_ignore_file(root);
-    let mut patterns: Vec<&str> = opts.exclude.iter().map(String::as_str).collect();
-    if opts.respect_ignore_file {
-        if let Some(p) = &ignore_patterns {
-            patterns.extend(p.iter().map(String::as_str));
-        }
-    }
-    let exclude = crate::rules::build_globset(&walk::patterns_to_globs(patterns))
-        .context("invalid exclude pattern")?;
+    let exclude = exclude_globset(root, opts)?;
 
-    let entries = walk::walk(
+    let walked = walk::walk(
         root,
         &walk::WalkOptions {
             include_node_modules: opts.include_node_modules,
+            skip_build_dirs: origin == Origin::Repository,
             exclude: &exclude,
         },
     );
-    let manifests = context::collect(&entries, opts.max_file_bytes);
+    let manifests = context::collect(root, &walked.entries, opts.max_file_bytes);
+    let mut entries = walked.entries;
+    // Files that a build or install step runs are read even inside skipped folders.
+    let known: HashSet<String> = entries.iter().map(|e| e.rel.clone()).collect();
+    let mut forced = Vec::new();
+    for rel in &manifests.forced_files {
+        if known.contains(rel) || exclude.is_match(rel) {
+            continue;
+        }
+        if let Some(abs) = walk::safe_file(root, rel) {
+            forced.push(rel.clone());
+            entries.push(walk::Entry {
+                rel: rel.clone(),
+                abs,
+                kind: walk::EntryKind::File,
+            });
+        }
+    }
+
+    let analyzers = scan_analyzers(pack, &manifests);
     let ctx = ScanContext {
         root: root.to_path_buf(),
         origin,
-        proc_macro_dirs: manifests.proc_macro_dirs,
-        lifecycle_script_targets: manifests.lifecycle_script_targets,
+        proc_macro_dirs: manifests.proc_macro_dirs.clone(),
+        lifecycle_script_targets: manifests.lifecycle_script_targets.clone(),
+        build_time_files: manifests.build_time_files.clone(),
     };
 
     let mut findings = Vec::new();
     if let Some(p) = &ignore_patterns {
         findings.push(repo::ignore_file_finding(p, opts.respect_ignore_file, &ctx));
+    }
+    for dir in &walked.skipped {
+        if dir.reason == walk::SkipReason::BuildDir {
+            let prefix = format!("{}/", dir.rel);
+            let inside = forced.iter().filter(|f| f.starts_with(&prefix)).count();
+            let total = walk::count_files(&dir.abs);
+            findings.push(repo::skipped_build_dir_finding(
+                &dir.rel, total, inside, &ctx,
+            ));
+        }
     }
     let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let mut files_scanned = 0u64;
@@ -112,13 +152,18 @@ pub fn scan_path(root: &Path, origin: Origin, opts: &ScanOptions) -> anyhow::Res
                 files_scanned += 1;
                 let decoded = classify::decode_text(&bytes);
                 let binary = decoded.is_none();
-                let text = if complete { decoded.as_deref() } else { None };
-                let kind = classify::classify(
-                    &entry.rel,
-                    decoded.as_deref(),
-                    binary,
-                    &manifests.build_scripts,
-                );
+                let text = decoded.as_deref();
+                let kind = classify::classify(&entry.rel, text, binary, &manifests);
+                if !complete && !binary {
+                    let runs = ctx.lifecycle_script_targets.contains(&entry.rel)
+                        || ctx.build_time_files.contains(&entry.rel);
+                    findings.push(repo::truncated_finding(
+                        &entry.rel,
+                        opts.max_file_bytes,
+                        runs,
+                        &ctx,
+                    ));
+                }
                 let file = ScannedFile {
                     rel_path: &entry.rel,
                     kind,
@@ -138,7 +183,24 @@ pub fn scan_path(root: &Path, origin: Origin, opts: &ScanOptions) -> anyhow::Res
         root: root.display().to_string(),
         files_scanned,
         findings,
+        lock_entries: Vec::new(),
     })
+}
+
+/// The paths a scan of `root` skips: `opts.exclude`, plus the patterns of the root's
+/// `.prebuildguardignore` when `opts.respect_ignore_file` is set.
+pub fn exclude_globset(root: &Path, opts: &ScanOptions) -> anyhow::Result<globset::GlobSet> {
+    let ignore_patterns = if opts.respect_ignore_file {
+        read_ignore_file(root)
+    } else {
+        None
+    };
+    let mut patterns: Vec<&str> = opts.exclude.iter().map(String::as_str).collect();
+    if let Some(p) = &ignore_patterns {
+        patterns.extend(p.iter().map(String::as_str));
+    }
+    crate::rules::build_globset(&walk::patterns_to_globs(patterns))
+        .context("invalid exclude pattern")
 }
 
 /// Severity (highest first), then path, line, column and rule id.
