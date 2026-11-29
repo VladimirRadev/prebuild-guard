@@ -235,6 +235,116 @@ fn respect_ignore_file_flag_is_accepted() {
         .code(0);
 }
 
+fn severities(findings: &serde_json::Value) -> Vec<String> {
+    findings
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["severity"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn min_severity_hides_lower_findings_in_json_and_sarif() {
+    // repo_npm_download: PG-NPM-002 and PG-SHELL-001 (high), PG-NPM-001 (medium).
+    let path = fixture("repo_npm_download");
+    let path = path.to_str().unwrap();
+    let all = json_of(&["scan", "--format", "json", path]);
+    assert_eq!(severities(&all["findings"]), ["high", "high", "medium"]);
+    let all = json_of(&["scan", "--format", "json", "--min-severity", "info", path]);
+    assert_eq!(all["findings"].as_array().unwrap().len(), 3);
+
+    let high = json_of(&["scan", "--format", "json", "--min-severity", "high", path]);
+    assert_eq!(severities(&high["findings"]), ["high", "high"]);
+    assert_eq!(high["files_scanned"], 1);
+
+    let sarif = json_of(&["scan", "--format", "sarif", "--min-severity", "high", path]);
+    let results = sarif["runs"][0]["results"].as_array().unwrap();
+    let ids: Vec<&str> = results
+        .iter()
+        .map(|r| r["ruleId"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["PG-NPM-002", "PG-SHELL-001"], "{results:?}");
+    assert!(results.iter().all(|r| r["level"] == "error"));
+
+    let none = json_of(&[
+        "scan",
+        "--format",
+        "sarif",
+        "--min-severity",
+        "critical",
+        path,
+    ]);
+    assert_eq!(none["runs"][0]["results"].as_array().unwrap().len(), 0);
+    let rules = none["runs"][0]["tool"]["driver"]["rules"]
+        .as_array()
+        .unwrap();
+    assert!(rules.iter().any(|r| r["id"] == "PG-NPM-001"));
+}
+
+#[test]
+fn min_severity_does_not_change_the_exit_code() {
+    for format in ["human", "json", "sarif"] {
+        bin()
+            .args(["scan", "--format", format, "--min-severity", "critical"])
+            .arg(fixture("repo_npm_download"))
+            .assert()
+            .code(1);
+    }
+    // The only finding (medium) is hidden, but --fail-on still counts it.
+    bin()
+        .args(["scan", "--fail-on", "medium", "--min-severity", "high"])
+        .arg(fixture("repo_npm_prepare"))
+        .assert()
+        .code(1);
+    bin()
+        .args(["scan", "--min-severity", "high"])
+        .arg(fixture("repo_npm_prepare"))
+        .assert()
+        .code(0);
+    bin()
+        .args(["scan", "--min-severity", "severe"])
+        .arg(fixture("repo_clean"))
+        .assert()
+        .code(2);
+}
+
+#[test]
+fn human_summary_counts_the_hidden_findings() {
+    let text = |min: &str| {
+        let out = bin()
+            .args(["scan", "--min-severity", min])
+            .arg(fixture("repo_npm_download"))
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let high = text("high");
+    assert!(high.contains("HIGH PG-NPM-002 package.json:6 "), "{high}");
+    assert!(!high.contains("MEDIUM"), "{high}");
+    assert!(
+        high.lines()
+            .last()
+            .unwrap()
+            .starts_with("2 finding(s) (2 high; 1 below high not shown) in 1 scanned file(s) in "),
+        "{high}"
+    );
+    let critical = text("critical");
+    assert_eq!(critical.lines().count(), 1, "{critical}");
+    assert!(
+        critical.starts_with(
+            "No findings at or above critical (3 below critical not shown). Scanned 1 file(s) in "
+        ),
+        "{critical}"
+    );
+    let info = text("info");
+    assert!(!info.contains("not shown"), "{info}");
+    assert!(
+        info.contains("3 finding(s) (2 high, 1 medium) in 1 scanned"),
+        "{info}"
+    );
+}
+
 #[test]
 fn rules_command_lists_builtin_rules() {
     bin().arg("rules").assert().code(0).stdout(

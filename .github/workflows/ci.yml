@@ -66,6 +66,9 @@ jobs:
           path: .
           deps: true
           fail-on: high
+          # Only high and critical go to the log and to code scanning; a scanner's own repository
+          # has many expected lower findings (build scripts of dependencies, the analyzers' patterns).
+          min-severity: high
           exclude: tests/**
           # A pull request from a fork gets a read-only token and cannot upload SARIF.
           upload-sarif: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}

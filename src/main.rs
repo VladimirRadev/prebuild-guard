@@ -28,8 +28,9 @@ enum Format {
     Sarif,
 }
 
+/// A severity on the command line (`--fail-on`, `--min-severity`).
 #[derive(Clone, Copy, ValueEnum)]
-enum FailOn {
+enum SeverityArg {
     Info,
     Low,
     Medium,
@@ -37,14 +38,14 @@ enum FailOn {
     Critical,
 }
 
-impl From<FailOn> for Severity {
-    fn from(f: FailOn) -> Self {
-        match f {
-            FailOn::Info => Severity::Info,
-            FailOn::Low => Severity::Low,
-            FailOn::Medium => Severity::Medium,
-            FailOn::High => Severity::High,
-            FailOn::Critical => Severity::Critical,
+impl From<SeverityArg> for Severity {
+    fn from(s: SeverityArg) -> Self {
+        match s {
+            SeverityArg::Info => Severity::Info,
+            SeverityArg::Low => Severity::Low,
+            SeverityArg::Medium => Severity::Medium,
+            SeverityArg::High => Severity::High,
+            SeverityArg::Critical => Severity::Critical,
         }
     }
 }
@@ -81,9 +82,14 @@ struct ScanArgs {
     /// without it the file is reported (PG-REPO-002) and not applied.
     #[arg(long)]
     respect_ignore_file: bool,
-    /// Exit with code 1 when a finding at or above this severity exists.
-    #[arg(long, value_enum, default_value_t = FailOn::High)]
-    fail_on: FailOn,
+    /// Exit with code 1 when a finding at or above this severity exists (counted before
+    /// --min-severity is applied).
+    #[arg(long, value_enum, default_value_t = SeverityArg::High)]
+    fail_on: SeverityArg,
+    /// Write only the findings at or above this severity to the report. The exit code still
+    /// counts every finding (see --fail-on).
+    #[arg(long, value_enum, default_value_t = SeverityArg::Info)]
+    min_severity: SeverityArg,
 }
 
 fn main() -> ExitCode {
@@ -148,8 +154,12 @@ fn scan_cmd(args: ScanArgs) -> anyhow::Result<ExitCode> {
         result.lock_entries.extend(dep.lock_entries);
         scan::sort_findings(&mut result.findings);
     }
+    // The exit code is decided on every finding, before --min-severity removes any.
+    let threshold: Severity = args.fail_on.into();
+    let failed = result.findings.iter().any(|f| f.severity >= threshold);
+    let hidden = report::retain_min_severity(&mut result, args.min_severity.into());
     let text = match args.format {
-        Format::Human => report::render_human(&result),
+        Format::Human => report::render_human(&result, hidden),
         Format::Json => report::render_json(&result),
         Format::Sarif => report::render_sarif(&result),
     };
@@ -157,8 +167,6 @@ fn scan_cmd(args: ScanArgs) -> anyhow::Result<ExitCode> {
         Some(path) => std::fs::write(path, text)?,
         None => print!("{text}"),
     }
-    let threshold: Severity = args.fail_on.into();
-    let failed = result.findings.iter().any(|f| f.severity >= threshold);
     Ok(if failed {
         ExitCode::from(1)
     } else {
